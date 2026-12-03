@@ -1,8 +1,8 @@
 /**
  * Real timestamped transcription through Vision Craft's provider router.
  *
- * The active provider is selected by AI_PROVIDER and can be OpenAI, Gemini,
- * or a self-hosted OpenAI-compatible local server. No Lovable AI Gateway.
+ * Uses the free-only router. Timestamped speech recognition currently runs
+ * through a self-hosted local Whisper-compatible endpoint; paid APIs are never used.
  */
 
 import { fetchMp3Chunk, type Mp3ChunkPlanEntry } from "./audioChunker.server";
