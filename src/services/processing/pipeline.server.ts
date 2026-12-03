@@ -14,6 +14,7 @@ import type { AnalysisJobRequest } from "@/services/analysis/contracts";
 import type { AnalysisStage, ProcessingStep } from "@/types/video-editor";
 
 import { selectShortClipCandidates } from "./clipSelection.server";
+import { AiGatewayError } from "./aiRouter.server";
 import { buildCreatorIntelligence } from "@/services/intelligence/creatorIntelligence";
 import {
   CLIPS_BUCKET,
@@ -70,6 +71,7 @@ export interface JobSnapshot {
   stageMessage: string | null;
   errorMessage: string | null;
   finished: boolean;
+  waitingForProvider?: boolean;
 }
 
 const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
@@ -125,6 +127,7 @@ function snapshot(job: Row): JobSnapshot {
     stageMessage: job.stage_message ?? null,
     errorMessage: job.error_message ?? null,
     finished: ["completed", "cancelled", "error"].includes(job.status),
+    waitingForProvider: String(job.stage_message ?? "").startsWith("Aguardando provedor gratuito:"),
   };
 }
 
@@ -1250,6 +1253,29 @@ export async function advanceJob(jobId: string): Promise<JobSnapshot> {
   } catch (error) {
     const message =
       error instanceof Error ? error.message : "Falha inesperada durante o processamento.";
+
+    // Provider exhaustion is a pause, not a terminal processing failure.
+    // The heartbeat is scheduled so the existing job sweeper naturally resumes
+    // this exact stage after the earliest provider cooldown expires.
+    if (error instanceof AiGatewayError && error.status === 503 && message.includes("Todos os provedores gratuitos estão indisponíveis")) {
+      const waitMatch = message.match(/aproximadamente (\\d+)s/i);
+      const waitSeconds = Math.max(30, Number(waitMatch?.[1] ?? 90));
+      const retryAt = Date.now() + waitSeconds * 1000;
+      const heartbeatAt = Math.max(Date.now(), retryAt - 90_000); // runner lease stale window
+      const { data, error: updateError } = await supabaseAdmin
+        .from("processing_jobs")
+        .update({
+          status: "running",
+          stage_message: `Aguardando provedor gratuito: nova tentativa após ${new Date(retryAt).toISOString()}.`,
+          last_heartbeat_at: new Date(heartbeatAt).toISOString(),
+        })
+        .eq("id", job.id)
+        .select("*")
+        .single();
+      if (updateError) throw new Error(updateError.message);
+      return snapshot(data);
+    }
+
     return failJob(job, stage, message);
   }
 
