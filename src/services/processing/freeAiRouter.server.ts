@@ -37,6 +37,7 @@ type ProviderState = { failures: number; cooldownUntil: number };
 const providerState = new Map<AiProviderName, ProviderState>();
 const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 const LOCAL_BASE_URL = (process.env["LOCAL_AI_BASE_URL"] ?? "http://127.0.0.1:11434/v1").replace(/\/$/, "");
+const LOCAL_TRANSCRIPTION_URL = (process.env["LOCAL_TRANSCRIPTION_BASE_URL"] ?? "").replace(/\/$/, "");
 const DEFAULT_FREE_MODEL = "openrouter/free";
 const FREE_MODEL_PATTERN = /:free$/i;
 
@@ -241,8 +242,8 @@ export async function transcribeAudio(params: {
   languageHint: string | null;
   prompt: string;
 }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
-  if (!isProviderConfigured("local")) {
-    throw new AiGatewayError(503, "Transcrição gratuita indisponível: configure um servidor local compatível com Whisper em LOCAL_AI_BASE_URL. Nenhuma API paga será chamada.");
+  if (!LOCAL_TRANSCRIPTION_URL) {
+    throw new AiGatewayError(503, "Transcrição gratuita indisponível: configure LOCAL_TRANSCRIPTION_BASE_URL com um servidor local que exponha /audio/transcriptions (por exemplo, LocalAI ou um servidor Whisper compatível). Nenhuma API paga será chamada.");
   }
 
   const form = new FormData();
@@ -255,7 +256,7 @@ export async function transcribeAudio(params: {
   if (params.languageHint) form.append("language", params.languageHint);
   if (params.prompt) form.append("prompt", params.prompt);
 
-  const response = await fetch(`${LOCAL_BASE_URL}/audio/transcriptions`, {
+  const response = await fetch(`${LOCAL_TRANSCRIPTION_URL}/audio/transcriptions`, {
     method: "POST",
     headers: process.env["LOCAL_AI_API_KEY"] ? { Authorization: `Bearer ${process.env["LOCAL_AI_API_KEY"]}` } : {},
     body: form,
