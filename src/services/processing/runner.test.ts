@@ -121,3 +121,27 @@ describe("runJob", () => {
     expect(calls).toBe(0);
   });
 });
+
+
+describe("provider cooldown", () => {
+  test("returns while the job is scheduled to resume after free-provider cooldown", async () => {
+    const job: FakeJob = { id: "job-wait", status: "running", last_heartbeat_at: null };
+    const { runJob } = await loadRunner(job, async () => ({
+      jobId: job.id,
+      projectId: "p",
+      status: "running",
+      stage: "transcribing",
+      progress: 30,
+      currentStep: "Transcrevendo",
+      stageMessage: "Aguardando provedor gratuito: nova tentativa após cooldown.",
+      errorMessage: null,
+      finished: false,
+      waitingForProvider: true,
+    }));
+
+    const result = await runJob("job-wait");
+    expect(result.reason).toBe("waiting");
+    expect(result.snapshot?.waitingForProvider).toBe(true);
+    expect(job.last_heartbeat_at).not.toBeNull();
+  });
+});
