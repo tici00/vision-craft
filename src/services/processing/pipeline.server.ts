@@ -1274,7 +1274,12 @@ export async function getCapabilities() {
   }
 
   return {
-    aiConfigured: Boolean(process.env["LOVABLE_API_KEY"]),
+    aiConfigured: Boolean(process.env["OPENROUTER_API_KEY"] || process.env["LOCAL_ANALYSIS_MODEL"] || process.env["LOCAL_AI_BASE_URL"]),
+    aiProviders: [
+      ...(process.env["OPENROUTER_API_KEY"] ? ["openrouter-free"] : []),
+      ...(process.env["LOCAL_ANALYSIS_MODEL"] || process.env["LOCAL_AI_BASE_URL"] ? ["local"] : []),
+    ],
+    transcriptionConfigured: Boolean(process.env["LOCAL_AI_BASE_URL"] || process.env["LOCAL_TRANSCRIPTION_MODEL"]),
     mediaWorkerConfigured: Boolean(worker),
     workerHealthy,
     workerFfmpeg,
