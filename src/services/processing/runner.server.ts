@@ -42,7 +42,7 @@ export interface RunResult {
   claimed: boolean;
   steps: number;
   snapshot: JobSnapshot | null;
-  reason: "finished" | "budget" | "not_claimed" | "terminal";
+  reason: "finished" | "waiting" | "budget" | "not_claimed" | "terminal";
 }
 
 /**
@@ -102,6 +102,11 @@ export async function runJob(jobId: string, budgetMs = RUN_BUDGET_MS): Promise<R
     steps += 1;
     if (snapshot.finished) {
       return { jobId, claimed: true, steps, snapshot, reason: "finished" };
+    }
+    if (snapshot.waitingForProvider) {
+      // Keep the scheduled heartbeat: the sweeper will reclaim the job only
+      // after the provider cooldown window has elapsed.
+      return { jobId, claimed: true, steps, snapshot, reason: "waiting" };
     }
     if (Date.now() >= deadline) break;
   }
