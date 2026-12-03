@@ -138,9 +138,8 @@ async function openRouterChat(request: ChatRequest): Promise<string> {
 }
 
 async function localChat(request: ChatRequest): Promise<string> {
-  const model = request.model && request.model !== DEFAULT_FREE_MODEL && FREE_MODEL_PATTERN.test(request.model)
-    ? request.model
-    : process.env["LOCAL_ANALYSIS_MODEL"] ?? "qwen2.5:7b-instruct";
+  // A cloud model ID is never forwarded to the local server.
+  const model = process.env["LOCAL_ANALYSIS_MODEL"] ?? "qwen2.5:7b-instruct";
   const response = await fetch(`${LOCAL_BASE_URL}/chat/completions`, {
     method: "POST",
     headers: {
