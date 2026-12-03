@@ -1258,7 +1258,7 @@ export async function advanceJob(jobId: string): Promise<JobSnapshot> {
     // The heartbeat is scheduled so the existing job sweeper naturally resumes
     // this exact stage after the earliest provider cooldown expires.
     if (error instanceof AiGatewayError && error.status === 503 && message.includes("Todos os provedores gratuitos estão indisponíveis")) {
-      const waitMatch = message.match(/aproximadamente (\\d+)s/i);
+      const waitMatch = message.match(/aproximadamente (\d+)s/i);
       const waitSeconds = Math.max(30, Number(waitMatch?.[1] ?? 90));
       const retryAt = Date.now() + waitSeconds * 1000;
       const heartbeatAt = Math.max(Date.now(), retryAt - 90_000); // runner lease stale window
