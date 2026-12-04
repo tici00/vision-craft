@@ -1,9 +1,10 @@
-import { Link, useRouterState } from "@tanstack/react-router";
-import { Film, LayoutGrid, PlusCircle, Sparkles, PanelLeftClose, PanelLeft } from "lucide-react";
+import { Link, useNavigate, useRouterState } from "@tanstack/react-router";
+import { Film, LayoutGrid, PlusCircle, Sparkles, PanelLeftClose, PanelLeft, LogOut } from "lucide-react";
 
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { useBackendStatus } from "@/hooks/useBackendStatus";
+import { supabase } from "@/integrations/supabase/client";
 
 const NAV = [
   { to: "/", label: "Projects", icon: LayoutGrid, exact: true },
@@ -18,6 +19,7 @@ export function AppSidebar({
   onToggle: () => void;
 }) {
   const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const navigate = useNavigate();
   const { status } = useBackendStatus();
 
   return (
@@ -91,6 +93,23 @@ export function AppSidebar({
 
 
       <div className="border-t border-sidebar-border p-2">
+        <Button
+          variant="ghost"
+          size="sm"
+          onClick={async () => {
+            const { error } = await supabase.auth.signOut();
+            if (error) {
+              console.error("[auth] Sign out failed", error);
+              return;
+            }
+            await navigate({ to: "/login", replace: true });
+          }}
+          className={cn("mb-1 w-full text-muted-foreground", collapsed && "px-0")}
+          title="Sign out"
+        >
+          <LogOut className="size-4" />
+          {!collapsed && <span className="ml-2">Sign out</span>}
+        </Button>
         <Button
           variant="ghost"
           size="sm"
