@@ -139,7 +139,9 @@ function snapshot(job: Row): JobSnapshot {
     errorMessage: job.error_message ?? null,
     finished: ["completed", "cancelled", "error"].includes(job.status),
     waitingForProvider: String(job.stage_message ?? "").startsWith("Aguardando provedor gratuito:"),
-    waitingForWorker: ["queued", "downloading", "extracting"].includes(String(visualAnalysis?.status)),
+    waitingForWorker:
+      ["queued", "downloading", "extracting"].includes(String(visualAnalysis?.status)) ||
+      String(job.stage_message ?? "").startsWith("Aguardando serviço de mídia:"),
   };
 }
 
@@ -1183,6 +1185,26 @@ async function runRendering(job: Row): Promise<Row> {
       worker_stage: "rendering",
       worker_last_sync_at: new Date().toISOString(),
       logs: await appendLog(job, `Falha ao renderizar lote: ${message}`),
+    });
+  }
+
+  const workerWaitMessage = results.find(
+    (result) =>
+      result.error?.includes("aguardando") ||
+      result.error?.includes("continuará em segundo plano"),
+  )?.error;
+  if (workerWaitMessage) {
+    // The worker owns this long-running render. Do not count this as a failed
+    // render attempt or poll it repeatedly inside the same runner invocation.
+    return updateJob(job.id, {
+      stage: "rendering",
+      status: "running",
+      progress: progressFor(rendered.length),
+      current_step: "Gerando os arquivos dos cortes",
+      stage_message: `Aguardando serviço de mídia: ${workerWaitMessage}`,
+      worker_stage: "rendering",
+      worker_last_sync_at: new Date().toISOString(),
+      logs: await appendLog(job, workerWaitMessage),
     });
   }
 
