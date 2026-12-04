@@ -84,3 +84,22 @@ For each capability, adapters declare input limits, supported formats/languages,
 - Do not remove the existing Render worker until a replacement has passed end-to-end tests.
 - Do not commit credentials or copy secrets into `.env`; local secrets belong in ignored `.env.local`, and hosted secrets belong in the server environment.
 - Do not claim a provider is free forever. Eligibility must be rechecked before enabling it.
+
+## Provider eligibility review — 2026-12-04
+
+This is a conservative review of official public documentation, not an assertion that these providers are already integrated.
+
+| Provider / capability | Evidence reviewed | Decision |
+| --- | --- | --- |
+| Google Gemini Developer API — text and image understanding | The official pricing page lists a Free tier with free input/output tokens for selected models; the image-understanding guide documents inline image input. The Free tier also states that submitted content may be used to improve Google's products. | Eligible for a controlled adapter only when the configured model is explicitly listed as Free and the app enforces that exact model allowlist. Do not enable grounding/search tools or any paid model. |
+| Google Gemini 3.5 Transcribe — speech | The official pricing page lists `gemini-3.5-transcribe` with Free Tier input and output, and describes word timestamps and diarization. | Candidate for a separate transcription adapter. Must verify the actual REST API contract, timestamp response shape, supported duration, and chunk-level completeness before production use. |
+| Groq Whisper — speech | Official documentation lists Whisper models with a per-hour price and also shows Free-plan rate limits (including audio-second quotas). | Not approved as a zero-cost provider in this project. The published per-hour price makes the no-charge guarantee ambiguous for the intended deployment; do not configure it as a fallback unless the provider documents an enforceable $0-only path. |
+| OpenRouter | Existing implementation uses the `openrouter/free` route or model IDs ending in `:free`. | Keep as an aggregator fallback, but do not count it as an independent inference provider. A model hosted by another vendor through OpenRouter does not create an independent provider account or quota. |
+
+Official references checked:
+- Gemini pricing and free-tier terms: https://ai.google.dev/gemini-api/docs/pricing
+- Gemini image input documentation: https://ai.google.dev/gemini-api/docs/image-understanding
+- Groq rate limits: https://console.groq.com/docs/rate-limits
+- Groq speech-to-text pricing and file limits: https://console.groq.com/docs/speech-to-text
+
+Important implementation consequence: Google is currently one independently verified cloud provider across multiple capabilities, not multiple independent providers. The application must not describe cloud routing as multi-provider until a second independent provider has a verified $0-only inference path for the same capability. Local self-hosted inference can be offered as an additional user-hosted option, but it is not a second cloud provider and its compute cost is borne by the user.
