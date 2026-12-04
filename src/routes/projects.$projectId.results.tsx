@@ -1,4 +1,4 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -173,13 +173,10 @@ function ResultsPage() {
                   <ClipCard
                     key={clip.id}
                     clip={clip}
-                    onPreview={() =>
-                      setPreview({
-                        id: clip.id,
-                        title: clip.title,
-                        durationSeconds: clip.durationSeconds,
-                        sourceStartSeconds: clip.sourceStartSeconds,
-                        videoUrl: clip.videoUrl,
+                    refreshPlaybackUrl={() =>
+                      videoProcessingService.refreshResultPlaybackUrl({
+                        projectId,
+                        resultId: clip.id,
                         kind: "clip",
                       })
                     }
@@ -400,23 +397,64 @@ function LongEditPanel({
 
 function ClipCard({
   clip,
-  onPreview,
+  refreshPlaybackUrl,
   onDownload,
   downloadPending,
   onKeepToggle,
   onDelete,
 }: {
   clip: ShortClip;
-  onPreview: () => void;
+  refreshPlaybackUrl: () => Promise<string | null>;
   onDownload: () => void;
   downloadPending: boolean;
   onKeepToggle: () => void;
   onDelete: () => void;
 }) {
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [playbackUrl, setPlaybackUrl] = useState<string | null>(null);
+  const [playbackLoading, setPlaybackLoading] = useState(false);
+  const [playbackError, setPlaybackError] = useState(false);
+
+  useEffect(() => {
+    if (!isPlaying) return;
+    let active = true;
+    setPlaybackLoading(true);
+    setPlaybackError(false);
+    refreshPlaybackUrl()
+      .then((url) => {
+        if (!active) return;
+        if (!url) {
+          setPlaybackError(true);
+          return;
+        }
+        setPlaybackUrl(url);
+      })
+      .catch(() => {
+        if (active) setPlaybackError(true);
+      })
+      .finally(() => {
+        if (active) setPlaybackLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [isPlaying, refreshPlaybackUrl]);
+
   return (
     <article className="panel hover-lift overflow-hidden">
       <div className="relative aspect-video border-b border-border bg-surface-raised">
-        {clip.thumbnailUrl ? (
+        {isPlaying && playbackUrl ? (
+          <video
+            key={playbackUrl}
+            src={playbackUrl}
+            controls
+            autoPlay
+            playsInline
+            preload="metadata"
+            className="size-full bg-background object-contain"
+            onError={() => setPlaybackError(true)}
+          />
+        ) : clip.thumbnailUrl ? (
           <img
             src={clip.thumbnailUrl}
             alt={clip.title}
@@ -428,9 +466,16 @@ function ClipCard({
             <Clapperboard className="size-6 opacity-50" />
           </div>
         )}
-        <span className="text-timecode absolute bottom-2 right-2 rounded-md bg-background/85 px-2 py-1 text-[11px]">
-          {formatTimecode(clip.durationSeconds)}
-        </span>
+        {isPlaying && (playbackLoading || playbackError) && (
+          <div className="absolute inset-0 grid place-items-center bg-background/80 text-sm text-muted-foreground">
+            {playbackLoading ? "Carregando vídeo…" : "Não foi possível carregar este vídeo."}
+          </div>
+        )}
+        {!isPlaying && (
+          <span className="text-timecode absolute bottom-2 right-2 rounded-md bg-background/85 px-2 py-1 text-[11px]">
+            {formatTimecode(clip.durationSeconds)}
+          </span>
+        )}
         {!clip.kept && (
           <span className="absolute left-2 top-2 rounded-md bg-background/85 px-2 py-1 text-[11px] text-muted-foreground">
             Discarded
@@ -469,10 +514,14 @@ function ClipCard({
             variant="outline"
             size="sm"
             disabled={!clip.videoUrl && !clip.videoStoragePath}
-            onClick={onPreview}
+            onClick={() => {
+              setPlaybackUrl(null);
+              setPlaybackError(false);
+              setIsPlaying((value) => !value);
+            }}
           >
             <Play className="size-4" />
-            Preview
+            {isPlaying ? "Fechar vídeo" : "Reproduzir"}
           </Button>
           <Button variant={clip.kept ? "secondary" : "default"} size="sm" onClick={onKeepToggle}>
             {clip.kept ? "Discard" : "Keep"}
