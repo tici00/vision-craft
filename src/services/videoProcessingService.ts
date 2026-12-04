@@ -102,7 +102,9 @@ function mapJob(row: Row): ProcessingJob {
     progress: Number(row.progress ?? 0),
     currentStep: row.current_step,
     stage: (row.stage ?? "queued") as AnalysisStage,
-    waitingForWorker: row.waiting_for_worker ?? true,
+    waitingForWorker: ["queued", "downloading", "extracting"].includes(
+      row.worker_payload?.visualAnalysis?.status,
+    ),
     steps: (row.steps ?? []) as ProcessingStep[],
     queuedAt: row.queued_at,
     startedAt: row.started_at,
@@ -470,7 +472,6 @@ export const videoProcessingService = {
         project_id: projectId,
         status: "queued",
         stage: "queued",
-        waiting_for_worker: false,
         progress: 0,
         current_step: null,
         steps: PROCESSING_STEP_TEMPLATE as unknown as Row,
