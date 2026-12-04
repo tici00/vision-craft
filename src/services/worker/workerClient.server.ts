@@ -10,6 +10,7 @@ export {
   workerRequest,
   checkWorkerHealth,
   extractAudio,
+  extractVideoFrames,
 } from "./workerClient.transport.server";
 
 export type {
@@ -21,6 +22,7 @@ export type {
   RenderClipsParams,
   WorkerHealth,
   WorkerConfig,
+  ExtractedVideoFrame,
 } from "./workerClient.transport.server";
 
 import {

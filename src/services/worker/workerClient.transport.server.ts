@@ -489,6 +489,38 @@ function mapRenderPayload(
   });
 }
 
+
+export interface ExtractedVideoFrame {
+  timestampSeconds: number;
+  mimeType: "image/jpeg";
+  data: string;
+}
+
+/** Extracts a bounded set of JPEG frames through the authenticated media worker. */
+export async function extractVideoFrames(params: {
+  sourceUrl: string;
+  intervalSeconds: number;
+  maxFrames?: number;
+}): Promise<ExtractedVideoFrame[]> {
+  const maxFrames = Math.max(1, Math.min(12, Math.floor(params.maxFrames ?? 12)));
+  const intervalSeconds = Math.max(5, Math.min(300, Math.floor(params.intervalSeconds)));
+  const payload = await workerRequest<{
+    ok?: boolean;
+    error?: string;
+    frames?: ExtractedVideoFrame[];
+  }>("/extract-frames", {
+    method: "POST",
+    contentType: "application/json",
+    body: JSON.stringify({ videoUrl: params.sourceUrl, intervalSeconds, maxFrames }),
+    timeoutMs: DEFAULT_TIMEOUT_MS,
+    diagnostics: { stage: "extract-video-frames", maxFrames, intervalSeconds },
+  });
+  if (!payload.ok || !Array.isArray(payload.frames) || payload.frames.length === 0) {
+    throw new WorkerError(502, "/extract-frames", payload.error ?? "O serviço de mídia não retornou frames.");
+  }
+  return payload.frames.slice(0, maxFrames);
+}
+
 /* ---------------------------------------------------------- async render jobs */
 
 /**

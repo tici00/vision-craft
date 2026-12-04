@@ -14,6 +14,7 @@ import type { AnalysisJobRequest } from "@/services/analysis/contracts";
 import type { AnalysisStage, ProcessingStep } from "@/types/video-editor";
 
 import { selectShortClipCandidates } from "./clipSelection.server";
+import { analyzeVideoFrames } from "./visualAnalysis.server";
 import { AiGatewayError } from "./aiRouter.server";
 import { buildCreatorIntelligence } from "@/services/intelligence/creatorIntelligence";
 import {
@@ -30,6 +31,7 @@ import {
   WORKER_SETUP_MESSAGE,
   checkWorkerHealth,
   extractAudio,
+  extractVideoFrames,
   getWorkerConfig,
   isWorkerConfigured,
   renderClips,
@@ -79,6 +81,7 @@ const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
   preparing: 8,
   extracting_audio: 18,
   transcribing: 30,
+  analyzing_video: 48,
   combining_signals: 58,
   scoring_segments: 66,
   preparing_outputs: 84,
@@ -90,6 +93,7 @@ const STAGE_LABEL: Partial<Record<AnalysisStage, string>> = {
   preparing: "Preparando vídeo",
   extracting_audio: "Extraindo áudio",
   transcribing: "Transcrevendo o vídeo",
+  analyzing_video: "Analisando imagens do vídeo",
   scoring_segments: "Selecionando os melhores momentos",
   preparing_outputs: "Preparando os cortes",
   rendering: "Gerando os arquivos dos cortes",
@@ -643,13 +647,13 @@ async function runTranscribing(job: Row): Promise<Row> {
       .update({ detected_language: language })
       .eq("id", job.project_id);
 
-    return moveTo(job, "scoring_segments", {
+    return moveTo(job, "analyzing_video", {
       steps: {
         detecting_language: "done",
         transcribing: "done",
         analyzing_audio: "done",
-        analyzing_video: "skipped",
-        combining_signals: "done",
+        analyzing_video: "pending",
+        combining_signals: "pending",
       },
       message: `${segments.length} trecho(s) de fala transcrito(s) a partir de ${plan.length} trecho(s) de áudio${
         language ? ` · idioma ${language}` : ""
@@ -699,17 +703,65 @@ async function runTranscribing(job: Row): Promise<Row> {
     .update({ detected_language: result.language })
     .eq("id", job.project_id);
 
-  return moveTo(job, "scoring_segments", {
+  return moveTo(job, "analyzing_video", {
     steps: {
       detecting_language: "done",
       transcribing: "done",
       analyzing_audio: "done",
-      analyzing_video: "skipped",
-      combining_signals: "done",
+      analyzing_video: "pending",
+      combining_signals: "pending",
     },
     message: `${result.segments.length} trecho(s) de fala transcrito(s)${
       result.language ? ` · idioma ${result.language}` : ""
-    }. A análise de imagem depende do serviço de mídia externo e não foi executada.`,
+    }. Próxima etapa: análise visual real dos frames.`,
+  });
+}
+
+
+async function runAnalyzingVideo(job: Row): Promise<Row> {
+  const request = await requestPayload(job);
+  if (!isWorkerConfigured()) {
+    throw new Error("Análise visual indisponível: configure o serviço de mídia para extrair frames reais do vídeo. Nenhum resultado visual será simulado.");
+  }
+
+  const workerPayload = (job.worker_payload && typeof job.worker_payload === "object"
+    ? job.worker_payload
+    : {}) as Record<string, unknown>;
+  const existing = workerPayload.visualAnalysis as Record<string, unknown> | undefined;
+  if (existing?.status === "completed" && existing.result) {
+    return moveTo(job, "scoring_segments", {
+      steps: { analyzing_video: "done", combining_signals: "done" },
+      message: "Análise visual recuperada do checkpoint persistido; nenhum frame foi reprocessado.",
+    });
+  }
+
+  const duration = Number(request.sourceVideo.durationSeconds ?? 0);
+  const intervalSeconds = Math.max(5, Math.min(300, Math.ceil(duration > 0 ? duration / 12 : 30)));
+  const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 12 * 3600);
+  const frames = await extractVideoFrames({ sourceUrl, intervalSeconds, maxFrames: 12 });
+  const result = await analyzeVideoFrames(frames, {
+    description: request.context.description,
+    mainActivity: request.context.mainActivity,
+    contentTypes: request.context.contentTypes,
+  });
+
+  const nextPayload = {
+    ...workerPayload,
+    visualAnalysis: {
+      status: "completed",
+      intervalSeconds,
+      frameTimestamps: frames.map((frame) => frame.timestampSeconds),
+      result,
+    },
+  };
+  const { error } = await supabaseAdmin.from("processing_jobs")
+    .update({ worker_payload: nextPayload as unknown as Row, worker_stage: "visual_analysis_completed" })
+    .eq("id", job.id);
+  if (error) throw new Error(error.message);
+
+  return moveTo(job, "scoring_segments", {
+    steps: { analyzing_video: "done", combining_signals: "done" },
+    message: `Análise visual concluída: ${result.framesAnalyzed} frames examinados e ${result.visualEvents.length} evento(s) visual(is) identificado(s) pelo modelo local ${result.model}.`,
   });
 }
 
@@ -764,9 +816,13 @@ async function runScoringSegments(job: Row): Promise<Row> {
     })),
   });
 
+  const visualAnalysis = ((job.worker_payload && typeof job.worker_payload === "object" ? job.worker_payload : {}) as Record<string, unknown>).visualAnalysis as { result?: { visualEvents?: { startSeconds: number; endSeconds: number; kind: string; description: string; intensity: number | null }[] } } | undefined;
+  const visualEvents = visualAnalysis?.result?.visualEvents ?? [];
+
   const selection = await selectShortClipCandidates({
     request,
     transcript,
+    visualEvents,
     weights: creator.weights,
     durationSeconds:
       request.sourceVideo.durationSeconds ??
@@ -834,7 +890,7 @@ async function runScoringSegments(job: Row): Promise<Row> {
         selection_rank: candidate.selectionRank,
         selection_reason: candidate.selectionReason,
         transcript_excerpt: excerptFor(candidate.startSeconds, candidate.endSeconds),
-        analysis_sources: ["transcript", "context"],
+        analysis_sources: visualEvents.length ? ["transcript", "context", "video"] : ["transcript", "context"],
         evaluations: { dimensions: candidate.scores } as unknown as Row,
         evaluated_at: new Date().toISOString(),
         order_index: index,
@@ -862,7 +918,7 @@ async function runScoringSegments(job: Row): Promise<Row> {
       reason_summary: candidate.reason,
       category: candidate.category ?? candidate.topic,
       reason_codes: candidate.criteria ?? [],
-      analysis_sources: ["transcript", "context"],
+      analysis_sources: visualEvents.length ? ["transcript", "context", "video"] : ["transcript", "context"],
     })),
   );
 
@@ -1235,8 +1291,10 @@ export async function advanceJob(jobId: string): Promise<JobSnapshot> {
       case "transcribing":
         job = await runTranscribing(job);
         break;
-      case "analyzing_audio":
       case "analyzing_video":
+        job = await runAnalyzingVideo(job);
+        break;
+      case "analyzing_audio":
       case "combining_signals":
       case "scoring_segments":
         job = await runScoringSegments(job);

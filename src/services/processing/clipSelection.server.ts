@@ -48,10 +48,12 @@ function dimensionBriefing(): string {
 export async function selectShortClipCandidates(params: {
   request: AnalysisJobRequest;
   transcript: TranscriptSegment[];
+  visualEvents?: { startSeconds: number; endSeconds: number; kind: string; description: string; intensity: number | null }[];
   durationSeconds: number | null;
   weights?: Partial<Record<keyof ClipScores, number>> | undefined;
 }): Promise<{ candidates: ClipCandidate[]; minimumClipCount: number; evaluatedCount: number }> {
   const { request, transcript, durationSeconds } = params;
+  const visualEvents = params.visualEvents ?? [];
   const output = request.outputs.shortClips;
   const minSeconds = output.minSeconds ?? 15;
   const maxSeconds = output.maxSeconds ?? 90;
@@ -75,6 +77,9 @@ export async function selectShortClipCandidates(params: {
     request.context.description ? `Contexto do vídeo: ${request.context.description}` : "",
     request.context.additionalInstructions ? `Instruções adicionais: ${request.context.additionalInstructions}` : "",
     request.context.audioVideoFlags.length ? `Sinais importantes: ${request.context.audioVideoFlags.join(", ")}.` : "",
+    visualEvents.length
+      ? "Use também estes eventos visuais reais, detectados nos frames, como evidência complementar. Só associe um evento a um candidato quando os timestamps se sobrepuserem; não invente conteúdo visual.\n" + visualEvents.map((event) => `[${event.startSeconds.toFixed(1)}-${event.endSeconds.toFixed(1)}s] ${event.kind}: ${event.description}`).join("\n")
+      : "Nenhum evento visual foi disponibilizado; não infira conteúdo visual.",
     "Cada corte deve começar e terminar em fronteiras naturais de fala.",
     "Para cada candidato, avalie as dimensões com nota de 0 a 1:",
     dimensionBriefing(),
