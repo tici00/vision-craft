@@ -131,6 +131,27 @@ async function createRenderJob(params: RenderClipsParams): Promise<{ jobId: stri
   return { jobId: payload.jobId };
 }
 
+async function retryRenderJobWithFreshSource(
+  jobId: string,
+  sourceUrl: string,
+): Promise<void> {
+  await workerRequest<{
+    ok?: boolean;
+    jobId?: string;
+    error?: string;
+  }>(`/render-jobs/${encodeURIComponent(jobId)}/retry`, {
+    method: "POST",
+    contentType: "application/json",
+    body: JSON.stringify({ videoUrl: sourceUrl }),
+    timeoutMs: 90 * 1000,
+    retries: 1,
+    diagnostics: {
+      stage: "render-job-refresh-source",
+      jobId,
+    },
+  });
+}
+
 async function loadRenderJobMapping(
   clipIds: string[],
 ): Promise<{
@@ -327,6 +348,24 @@ export async function renderClips(
   }
 
   if (job.status === "failed") {
+    // A worker restart may have resumed a job with an expired Supabase signed
+    // URL. Refresh and retry only source-download HTTP failures; real FFmpeg
+    // failures keep the normal bounded retry path in the processing pipeline.
+    if (job.error && /HTTP (400|401|403|404|410)\\b/.test(job.error)) {
+      await retryRenderJobWithFreshSource(workerJobId, params.sourceUrl);
+      await releaseActiveBatch(
+        clipIds,
+        "Acesso temporário ao vídeo renovado; o serviço de mídia está repetindo o download.",
+      );
+      return params.clips.map((clip) => ({
+        id: clip.id,
+        downloadUrl: null,
+        startSeconds: clip.startSeconds,
+        endSeconds: clip.endSeconds,
+        error: "Acesso temporário ao vídeo renovado; aguardando a nova tentativa.",
+      }));
+    }
+
     await removeRenderJobMapping(processingJobId, payload, clipIds);
     return mapRenderPayload(params, result);
   }
