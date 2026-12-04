@@ -1,3 +1,4 @@
+import { getSharedProviderHealth, recordSharedProviderFailure, recordSharedProviderSuccess } from "./providerHealth.server";
 /**
  * Capability-specific visual routing. Gemini is opt-in only when the owner
  * confirms a Google AI Studio free-tier project without billing; local vision
@@ -147,12 +148,27 @@ export async function analyzeVideoFrames(frames: ExtractedVideoFrame[], context:
     ...(process.env["LOCAL_VISION_MODEL"] && (process.env["LOCAL_VISION_BASE_URL"] || process.env["LOCAL_AI_BASE_URL"]) ? ["local" as const] : []),
   ];
   const errors: string[] = [];
-  for (const provider of providers) {
-    try { return provider === "gemini" ? await analyzeWithGemini(frames, context) : provider === "cloudflare" ? await analyzeWithCloudflare(frames, context) : await analyzeLocally(frames, context); }
-    catch (error) {
+  const health = await Promise.all(providers.map(async (provider) => ({
+    provider,
+    state: await getSharedProviderHealth("vision", provider),
+  })));
+  const eligible = health.filter(({ state }) => state.cooldownUntil <= Date.now());
+  const candidates = eligible.length ? eligible : health;
+  for (const { provider, state } of candidates) {
+    if (state.cooldownUntil > Date.now()) continue;
+    try {
+      const result = provider === "gemini" ? await analyzeWithGemini(frames, context) : provider === "cloudflare" ? await analyzeWithCloudflare(frames, context) : await analyzeLocally(frames, context);
+      await recordSharedProviderSuccess("vision", provider);
+      return result;
+    } catch (error) {
       const normalized = error instanceof AiGatewayError ? error : new AiGatewayError(502, String(error), null, provider);
+      const cooldownMs = normalized.status === 429 ? 60_000 : normalized.status === 401 || normalized.status === 403 ? 5 * 60_000 : normalized.status >= 500 || normalized.status === 408 ? 30_000 : 15_000;
+      await recordSharedProviderFailure("vision", provider, cooldownMs, normalized.message);
       errors.push(`${provider}: ${normalized.message}`);
     }
   }
-  throw new AiGatewayError(503, `Todos os provedores gratuitos de análise visual estão indisponíveis. Este lote de frames permanece pendente; os lotes já salvos não serão repetidos. ${errors.join(" | ")}`);
+  const retryValues = await Promise.all(providers.map(async (provider) => (await getSharedProviderHealth("vision", provider)).cooldownUntil));
+  const nextRetry = Math.min(...retryValues.filter((value) => value > Date.now()));
+  const waitSeconds = Number.isFinite(nextRetry) ? Math.max(1, Math.ceil((nextRetry - Date.now()) / 1000)) : 60;
+  throw new AiGatewayError(503, `Todos os provedores gratuitos de análise visual estão indisponíveis. Este lote de frames permanece pendente; os lotes já salvos não serão repetidos. Nova tentativa em aproximadamente ${waitSeconds}s. ${errors.join(" | ")}`);
 }

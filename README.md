@@ -130,3 +130,20 @@ free quota is not multiplied by using multiple models. The app does not yet
 have a persistent, cross-instance Neurons ledger, so keep the account on the
 Workers Free plan where excess requests fail rather than switch to Workers
 Paid or prepaid credits.
+
+## Shared AI provider health
+
+Provider cooldowns for text, timestamped transcription, and visual analysis are
+shared across app instances through the server-only Supabase service-role client.
+The migration
+`supabase/migrations/20261204150000_add_shared_ai_provider_health.sql`
+creates a private health table and an atomic database function for recording
+success/failure and cooldown state. The table has RLS enabled and grants access
+only to the service role; the RPC is not executable by anonymous or
+authenticated client roles.
+
+Apply the migration to the Supabase project before deploying this branch.
+Until it is applied, provider health falls back to process-local memory and is
+not shared across instances. The persisted state is a circuit breaker, not a
+usage/quota ledger: it does not estimate Cloudflare Neurons or guarantee
+account-level billing limits.

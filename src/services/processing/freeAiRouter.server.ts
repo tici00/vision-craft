@@ -1,3 +1,4 @@
+import { getSharedProviderHealth, recordSharedProviderFailure, recordSharedProviderSuccess } from "./providerHealth.server";
 /**
  * Free-only AI routing for Vision Craft.
  *
@@ -239,26 +240,29 @@ async function runChatWithFallback(request: ChatRequest): Promise<string> {
     throw new AiGatewayError(503, "Nenhum provedor gratuito de análise está configurado. Configure OpenRouter free, Gemini Free Tier, NVIDIA NIM Free Endpoint explicitamente confirmado ou um servidor local Ollama compatível.");
   }
 
-  const available = providers.filter((provider) => stateFor(provider).cooldownUntil <= Date.now());
+  const health = new Map<AiProviderName, ProviderState>();
+  await Promise.all(providers.map(async (provider) => health.set(provider, await getSharedProviderHealth("text", provider))));
+  const available = providers.filter((provider) => (health.get(provider)?.cooldownUntil ?? 0) <= Date.now());
   const candidates = available.length ? available : providers;
   const errors: string[] = [];
 
   for (const provider of candidates) {
-    if (stateFor(provider).cooldownUntil > Date.now()) continue;
+    const providerHealth = health.get(provider) ?? { failures: 0, cooldownUntil: 0 };
+    if (providerHealth.cooldownUntil > Date.now()) continue;
     try {
       const result = provider === "openrouter" ? await openRouterChat(request) : provider === "gemini" ? await geminiChat(request) : provider === "nvidia" ? await nvidiaChat(request) : provider === "cloudflare" ? await cloudflareChat(request) : await localChat(request);
-      recordSuccess(provider);
+      await recordSharedProviderSuccess("text", provider);
       return result;
     } catch (error) {
       const normalized = error instanceof AiGatewayError
         ? error
         : new AiGatewayError(502, error instanceof Error ? error.message : String(error), null, provider);
-      recordFailure(provider, normalized.status);
+      health.set(provider, await recordSharedProviderFailure("text", provider, cooldownMs(normalized.status), normalized.message));
       errors.push(`${provider}: ${normalized.message}`);
     }
   }
 
-  const nextRetry = Math.min(...providers.map((provider) => stateFor(provider).cooldownUntil).filter((until) => until > Date.now()));
+  const nextRetry = Math.min(...providers.map((provider) => health.get(provider)?.cooldownUntil ?? 0).filter((until) => until > Date.now()));
   const waitSeconds = Number.isFinite(nextRetry) ? Math.max(1, Math.ceil((nextRetry - Date.now()) / 1000)) : 60;
   throw new AiGatewayError(503, `Todos os provedores gratuitos estão indisponíveis. O Vision Craft não recorrerá a APIs pagas. Tente novamente em aproximadamente ${waitSeconds}s. ${errors.join(" | ")}`);
 }
@@ -399,20 +403,20 @@ export async function transcribeAudio(params: {
   if (!providers.length) throw new AiGatewayError(503, "Transcrição gratuita indisponível. Configure Groq, Cloudflare Workers AI Free (sem plano pago) ou Whisper local.");
   const errors: string[] = [];
   for (const provider of providers) {
-    const state = transcriptionStateFor(provider);
+    const state = await getSharedProviderHealth("transcription", provider);
     if (state.cooldownUntil > Date.now()) continue;
     try {
       const result = provider === "groq" ? await groqTranscribe(params) : provider === "cloudflare" ? await cloudflareTranscribe(params) : await localTranscribe(params);
-      transcriptionProviderState.set(provider, { failures: 0, cooldownUntil: 0 });
+      await recordSharedProviderSuccess("transcription", provider);
       return result;
     } catch (error) {
       const normalized = error instanceof AiGatewayError ? error : new AiGatewayError(502, String(error), null, provider);
-      state.failures += 1;
-      state.cooldownUntil = Date.now() + cooldownMs(normalized.status) * Math.min(state.failures, 5);
+      await recordSharedProviderFailure("transcription", provider, cooldownMs(normalized.status), normalized.message);
       errors.push(`${provider}: ${normalized.message}`);
     }
   }
-  const retryAt = Math.min(...providers.map((provider) => transcriptionStateFor(provider).cooldownUntil).filter((value) => value > Date.now()));
+  const healthStates = await Promise.all(providers.map((provider) => getSharedProviderHealth("transcription", provider)));
+  const retryAt = Math.min(...healthStates.map((state) => state.cooldownUntil).filter((value) => value > Date.now()));
   const wait = Number.isFinite(retryAt) ? Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) : 60;
   throw new AiGatewayError(503, `Todos os provedores gratuitos de transcrição estão indisponíveis. O trecho atual permanece pendente e será retomado sem repetir os trechos concluídos. Nova tentativa em aproximadamente ${wait}s. ${errors.join(" | ")}`);
 }
