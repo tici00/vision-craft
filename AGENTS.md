@@ -1,10 +1,16 @@
-<!-- LOVABLE:BEGIN -->
-> [!IMPORTANT]
-> This project is connected to [Lovable](https://lovable.dev). Avoid rewriting
-> published git history — force pushing, or rebasing/amending/squashing commits
-> that are already pushed — as it rewrites history on Lovable's side and the
-> user will likely lose their project history.
->
-> Commits you push to the connected branch sync back to Lovable and show up in
-> the editor, so keep the branch in a working state.
-<!-- LOVABLE:END -->
+# Vision Craft — repository instructions
+
+This project is developed directly in GitHub. Do not add dependencies on Lovable,
+Lovable Cloud, or external visual editors.
+
+## Safety
+- Never commit .env, .env.local, API tokens, service-role keys, or provider credentials.
+- Keep SUPABASE_SERVICE_ROLE_KEY server-only. Never expose it through VITE_ variables.
+- All user-owned records and Storage objects must be protected by owner-scoped RLS.
+- Do not add permissive anon policies to application data or private Storage buckets.
+
+## Workflow
+- Use Bun and the committed bun.lock.
+- Run `bun test` and `bun run build` for meaningful code changes.
+- Keep Supabase migrations in supabase/migrations and apply them in chronological dependency order.
+- Never rewrite published main history.
