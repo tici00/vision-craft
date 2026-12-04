@@ -31,13 +31,13 @@ import {
   WORKER_SETUP_MESSAGE,
   checkWorkerHealth,
   extractAudio,
+  extractVideoFrames,
   getWorkerConfig,
   isWorkerConfigured,
   renderClips,
   type RenderClipRequest,
 } from "@/services/worker/workerClient.server";
 import {
-  extractVideoFrames,
   transcribeAudioChunks,
   transcribeDirectSource,
   transcribeMp3Chunk,
@@ -81,6 +81,7 @@ const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
   preparing: 8,
   extracting_audio: 18,
   transcribing: 30,
+  analyzing_video: 48,
   combining_signals: 58,
   scoring_segments: 66,
   preparing_outputs: 84,
@@ -91,7 +92,8 @@ const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
 const STAGE_LABEL: Partial<Record<AnalysisStage, string>> = {
   preparing: "Preparando vídeo",
   extracting_audio: "Extraindo áudio",
-  transcribing: "Transcrevendo o vídeo",\n  analyzing_video: "Analisando imagens do vídeo",
+  transcribing: "Transcrevendo o vídeo",
+  analyzing_video: "Analisando imagens do vídeo",
   scoring_segments: "Selecionando os melhores momentos",
   preparing_outputs: "Preparando os cortes",
   rendering: "Gerando os arquivos dos cortes",
@@ -645,13 +647,13 @@ async function runTranscribing(job: Row): Promise<Row> {
       .update({ detected_language: language })
       .eq("id", job.project_id);
 
-    return moveTo(job, "scoring_segments", {
+    return moveTo(job, "analyzing_video", {
       steps: {
         detecting_language: "done",
         transcribing: "done",
         analyzing_audio: "done",
-        analyzing_video: "skipped",
-        combining_signals: "done",
+        analyzing_video: "pending",
+        combining_signals: "pending",
       },
       message: `${segments.length} trecho(s) de fala transcrito(s) a partir de ${plan.length} trecho(s) de áudio${
         language ? ` · idioma ${language}` : ""
@@ -701,13 +703,13 @@ async function runTranscribing(job: Row): Promise<Row> {
     .update({ detected_language: result.language })
     .eq("id", job.project_id);
 
-  return moveTo(job, "scoring_segments", {
+  return moveTo(job, "analyzing_video", {
     steps: {
       detecting_language: "done",
       transcribing: "done",
       analyzing_audio: "done",
-      analyzing_video: "skipped",
-      combining_signals: "done",
+      analyzing_video: "pending",
+      combining_signals: "pending",
     },
     message: `${result.segments.length} trecho(s) de fala transcrito(s)${
       result.language ? ` · idioma ${result.language}` : ""
@@ -814,9 +816,13 @@ async function runScoringSegments(job: Row): Promise<Row> {
     })),
   });
 
+  const visualAnalysis = ((job.worker_payload && typeof job.worker_payload === "object" ? job.worker_payload : {}) as Record<string, unknown>).visualAnalysis as { result?: { visualEvents?: { startSeconds: number; endSeconds: number; kind: string; description: string; intensity: number | null }[] } } | undefined;
+  const visualEvents = visualAnalysis?.result?.visualEvents ?? [];
+
   const selection = await selectShortClipCandidates({
     request,
     transcript,
+    visualEvents,
     weights: creator.weights,
     durationSeconds:
       request.sourceVideo.durationSeconds ??
@@ -912,7 +918,7 @@ async function runScoringSegments(job: Row): Promise<Row> {
       reason_summary: candidate.reason,
       category: candidate.category ?? candidate.topic,
       reason_codes: candidate.criteria ?? [],
-      analysis_sources: ["transcript", "context"],
+      analysis_sources: visualEvents.length ? ["transcript", "context", "video"] : ["transcript", "context"],
     })),
   );
 
@@ -1285,8 +1291,10 @@ export async function advanceJob(jobId: string): Promise<JobSnapshot> {
       case "transcribing":
         job = await runTranscribing(job);
         break;
-      case "analyzing_audio":
       case "analyzing_video":
+        job = await runAnalyzingVideo(job);
+        break;
+      case "analyzing_audio":
       case "combining_signals":
       case "scoring_segments":
         job = await runScoringSegments(job);
