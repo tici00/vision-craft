@@ -1,19 +1,5 @@
--- Generated clips are persisted in Supabase Storage by the processing pipeline.
--- The UI uses short-lived signed URLs for Preview and Download, which requires
--- SELECT access on storage.objects for the generated-clips bucket.
-DO $$
-BEGIN
-  IF NOT EXISTS (
-    SELECT 1
-    FROM pg_policies
-    WHERE schemaname = 'storage'
-      AND tablename = 'objects'
-      AND policyname = 'Open read generated clips'
-  ) THEN
-    CREATE POLICY "Open read generated clips"
-      ON storage.objects
-      FOR SELECT
-      TO anon, authenticated
-      USING (bucket_id = 'generated-clips');
-  END IF;
-END $$;
+-- Public read policies were intentionally retired.
+-- The 20261204190000_add_user_ownership_and_private_storage migration
+-- creates owner-scoped authenticated access for generated-clips instead.
+DROP POLICY IF EXISTS "Open read generated clips" ON storage.objects;
+DROP POLICY IF EXISTS "Allow generated clips signed reads" ON storage.objects;
