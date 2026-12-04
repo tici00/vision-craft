@@ -5,6 +5,8 @@ import {
   Link,
   createRootRouteWithContext,
   useRouter,
+  useLocation,
+  useNavigate,
   HeadContent,
   Scripts,
 } from "@tanstack/react-router";
@@ -13,6 +15,8 @@ import { useEffect, type ReactNode } from "react";
 import appCss from "../styles.css?url";
 import { AppSidebar } from "@/components/layout/AppSidebar";
 import { Toaster } from "@/components/ui/sonner";
+import { Loader2 } from "lucide-react";
+import { supabase } from "@/integrations/supabase/client";
 
 function NotFoundComponent() {
   return (
@@ -121,16 +125,54 @@ function RootShell({ children }: { children: ReactNode }) {
 function RootComponent() {
   const { queryClient } = Route.useRouteContext();
   const [collapsed, setCollapsed] = useState(false);
+  const [authReady, setAuthReady] = useState(false);
+  const [authenticated, setAuthenticated] = useState(false);
+  const pathname = useLocation({ select: (location) => location.pathname });
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    let active = true;
+    void supabase.auth.getSession().then(({ data, error }) => {
+      if (!active) return;
+      if (error) console.error("[auth] Failed to restore session", error);
+      setAuthenticated(Boolean(data.session));
+      setAuthReady(true);
+    });
+    const { data } = supabase.auth.onAuthStateChange((_event, session) => {
+      setAuthenticated(Boolean(session));
+      setAuthReady(true);
+    });
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!authReady) return;
+    if (!authenticated && pathname !== "/login") {
+      void navigate({ to: "/login", replace: true });
+    } else if (authenticated && pathname === "/login") {
+      void navigate({ to: "/", replace: true });
+    }
+  }, [authReady, authenticated, pathname, navigate]);
 
   return (
     <QueryClientProvider client={queryClient}>
-      <div className="flex min-h-screen w-full bg-background">
-        <AppSidebar collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
-        <div className="flex min-w-0 flex-1 flex-col">
-          {/* Required: nested routes render here. */}
-          <Outlet />
+      {!authReady || (!authenticated && pathname !== "/login") ? (
+        <div className="flex min-h-screen items-center justify-center bg-background">
+          <Loader2 className="size-6 animate-spin text-muted-foreground" />
         </div>
-      </div>
+      ) : pathname === "/login" ? (
+        <Outlet />
+      ) : (
+        <div className="flex min-h-screen w-full bg-background">
+          <AppSidebar collapsed={collapsed} onToggle={() => setCollapsed((value) => !value)} />
+          <div className="flex min-w-0 flex-1 flex-col">
+            <Outlet />
+          </div>
+        </div>
+      )}
       <Toaster position="bottom-right" />
     </QueryClientProvider>
   );
