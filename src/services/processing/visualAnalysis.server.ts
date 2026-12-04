@@ -14,7 +14,7 @@ export interface PersistableVisualEvent {
   intensity: number | null;
 }
 export interface VisualAnalysisResult {
-  provider: "gemini" | "local";
+  provider: "gemini" | "cloudflare" | "local";
   model: string;
   framesAnalyzed: number;
   analyzedAt: string;
@@ -47,7 +47,7 @@ function promptFor(frames: ExtractedVideoFrame[], context: VisualContext): strin
   ].join("\n");
 }
 
-function normalize(raw: string, frames: ExtractedVideoFrame[], provider: "gemini" | "local", model: string): VisualAnalysisResult {
+function normalize(raw: string, frames: ExtractedVideoFrame[], provider: "gemini" | "cloudflare" | "local", model: string): VisualAnalysisResult {
   const parsed = parseJsonResponse<ParsedVisual>(raw);
   const visualEvents = (Array.isArray(parsed.visualEvents) ? parsed.visualEvents : []).map((event) => {
     const item = event as Record<string, unknown>;
@@ -82,6 +82,43 @@ async function analyzeWithGemini(frames: ExtractedVideoFrame[], context: VisualC
   return normalize(raw, frames, "gemini", "gemini-3.1-flash-lite");
 }
 
+async function analyzeWithCloudflare(frames: ExtractedVideoFrame[], context: VisualContext): Promise<VisualAnalysisResult> {
+  const token = process.env["CLOUDFLARE_API_TOKEN"];
+  const accountId = process.env["CLOUDFLARE_ACCOUNT_ID"];
+  if (!token || !accountId || process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] !== "true") {
+    throw new AiGatewayError(503, "Cloudflare Vision desativado: exige conta Workers Free confirmada, sem plano pago ou créditos pré-pagos.", null, "cloudflare");
+  }
+  const visualEvents: PersistableVisualEvent[] = [];
+  const sceneChanges: number[] = [];
+  for (const frame of frames) {
+    const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/moondream/moondream3.1-9B-A2B`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        image: `data:${frame.mimeType};base64,${frame.data}`,
+        task: "query",
+        question: `Descreva objetivamente o que está acontecendo neste frame de vídeo em português. Contexto: ${context.description ?? "não informado"}; atividade: ${context.mainActivity ?? "não informada"}. Identifique apenas elementos e ações realmente visíveis, sem inferir acontecimentos fora do frame.`,
+      }),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!response.ok) {
+      const detail = (await response.text().catch(() => "")).slice(0, 300);
+      throw new AiGatewayError(response.status, `Falha no Cloudflare Vision: ${detail || response.statusText}`, null, "cloudflare");
+    }
+    const envelope = await response.json() as { success?: boolean; result?: { response?: string; description?: string }; errors?: { message?: string }[] };
+    const description = envelope.result?.response ?? envelope.result?.description ?? "";
+    if (!description.trim()) throw new AiGatewayError(502, "Cloudflare Moondream retornou uma descrição vazia.", null, "cloudflare");
+    visualEvents.push({
+      startSeconds: frame.timestampSeconds,
+      endSeconds: frame.timestampSeconds,
+      kind: "other",
+      description: description.slice(0, 500),
+      intensity: null,
+    });
+  }
+  return { provider: "cloudflare", model: "@cf/moondream/moondream3.1-9B-A2B", framesAnalyzed: frames.length, analyzedAt: new Date().toISOString(), visualEvents, sceneChanges };
+}
+
 async function analyzeLocally(frames: ExtractedVideoFrame[], context: VisualContext): Promise<VisualAnalysisResult> {
   const config = localConfig();
   const imageParts = frames.map((frame) => ({ type: "image_url", image_url: { url: `data:${frame.mimeType};base64,${frame.data}` } }));
@@ -104,13 +141,14 @@ async function analyzeLocally(frames: ExtractedVideoFrame[], context: VisualCont
 
 export async function analyzeVideoFrames(frames: ExtractedVideoFrame[], context: VisualContext): Promise<VisualAnalysisResult> {
   if (!frames.length) throw new AiGatewayError(400, "Nenhum frame disponível para análise visual.");
-  const providers: ("gemini" | "local")[] = [
+  const providers: ("gemini" | "cloudflare" | "local")[] = [
     ...(process.env["GEMINI_API_KEY"] && process.env["GEMINI_FREE_TIER_ONLY"] === "true" ? ["gemini" as const] : []),
+    ...(process.env["CLOUDFLARE_API_TOKEN"] && process.env["CLOUDFLARE_ACCOUNT_ID"] && process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] === "true" ? ["cloudflare" as const] : []),
     ...(process.env["LOCAL_VISION_MODEL"] && (process.env["LOCAL_VISION_BASE_URL"] || process.env["LOCAL_AI_BASE_URL"]) ? ["local" as const] : []),
   ];
   const errors: string[] = [];
   for (const provider of providers) {
-    try { return provider === "gemini" ? await analyzeWithGemini(frames, context) : await analyzeLocally(frames, context); }
+    try { return provider === "gemini" ? await analyzeWithGemini(frames, context) : provider === "cloudflare" ? await analyzeWithCloudflare(frames, context) : await analyzeLocally(frames, context); }
     catch (error) {
       const normalized = error instanceof AiGatewayError ? error : new AiGatewayError(502, String(error), null, provider);
       errors.push(`${provider}: ${normalized.message}`);

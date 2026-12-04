@@ -5,8 +5,8 @@
  * Local inference is optional and never incurs an API charge.
  * Only explicitly verified free-tier routes and optional local inference are registered.
  */
-export type AiProviderName = "openrouter" | "gemini" | "local";
-type TranscriptionProviderName = "groq" | "local";
+export type AiProviderName = "openrouter" | "gemini" | "nvidia" | "cloudflare" | "local";
+type TranscriptionProviderName = "groq" | "cloudflare" | "local";
 
 export class AiGatewayError extends Error {
   status: number;
@@ -41,6 +41,7 @@ const LOCAL_BASE_URL = (process.env["LOCAL_AI_BASE_URL"] ?? "http://127.0.0.1:11
 const LOCAL_TRANSCRIPTION_URL = (process.env["LOCAL_TRANSCRIPTION_BASE_URL"] ?? "").replace(/\/$/, "");
 const GEMINI_MODEL = "gemini-3.1-flash-lite";
 const GROQ_MODEL = "whisper-large-v3-turbo";
+const NVIDIA_MODEL = "meta/llama-3.2-3b-instruct"; // catalog lists this model as a Free Endpoint
 const transcriptionProviderState = new Map<TranscriptionProviderName, ProviderState>();
 const DEFAULT_FREE_MODEL = "openrouter/free";
 const FREE_MODEL_PATTERN = /:free$/i;
@@ -56,14 +57,17 @@ function stateFor(provider: AiProviderName): ProviderState {
 
 function isProviderConfigured(provider: AiProviderName): boolean {
   if (provider === "openrouter") return Boolean(process.env["OPENROUTER_API_KEY"]);
+  if (provider === "gemini") return Boolean(process.env["GEMINI_API_KEY"] && process.env["GEMINI_FREE_TIER_ONLY"] === "true");
+  if (provider === "nvidia") return Boolean(process.env["NVIDIA_API_KEY"] && process.env["NVIDIA_NIM_FREE_ENDPOINT_ONLY"] === "true");
+  if (provider === "cloudflare") return Boolean(process.env["CLOUDFLARE_API_TOKEN"] && process.env["CLOUDFLARE_ACCOUNT_ID"] && process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] === "true");
   return Boolean(process.env["LOCAL_AI_BASE_URL"] || process.env["LOCAL_ANALYSIS_MODEL"]);
 }
 
 function orderedProviders(): AiProviderName[] {
-  const requested = (process.env["AI_PROVIDER_ORDER"] ?? "gemini,openrouter,local")
+  const requested = (process.env["AI_PROVIDER_ORDER"] ?? "gemini,nvidia,cloudflare,openrouter,local")
     .split(",")
     .map((value) => value.trim().toLowerCase())
-    .filter((value): value is AiProviderName => value === "openrouter" || value === "gemini" || value === "local");
+    .filter((value): value is AiProviderName => value === "openrouter" || value === "gemini" || value === "nvidia" || value === "cloudflare" || value === "local");
   return [...new Set(requested)].filter(isProviderConfigured);
 }
 
@@ -166,6 +170,40 @@ async function geminiChat(request: ChatRequest): Promise<string> {
   return content;
 }
 
+async function nvidiaChat(request: ChatRequest): Promise<string> {
+  const key = process.env["NVIDIA_API_KEY"];
+  if (!key || process.env["NVIDIA_NIM_FREE_ENDPOINT_ONLY"] !== "true") throw new AiGatewayError(503, "NVIDIA NIM desativado: habilite somente para endpoints marcados como Free Endpoint no catálogo.", null, "nvidia");
+  const text = request.parts.filter((part): part is Extract<ContentPart, { type: "text" }> => part.type === "text").map((part) => part.text).join("\n");
+  if (!text.trim()) throw new AiGatewayError(400, "A análise não contém texto para enviar.", null, "nvidia");
+  const response = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+    method: "POST", headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: NVIDIA_MODEL, messages: [{ role: "system", content: request.system }, { role: "user", content: text }], temperature: 0, max_tokens: request.maxOutputTokens ?? 2048 }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw await responseError(response, "nvidia");
+  const payload = await response.json() as { choices?: { message?: { content?: string } }[] };
+  const content = payload.choices?.[0]?.message?.content;
+  if (!content?.trim()) throw new AiGatewayError(502, "NVIDIA NIM retornou resposta vazia.", null, "nvidia");
+  return content;
+}
+
+async function cloudflareChat(request: ChatRequest): Promise<string> {
+  const token = process.env["CLOUDFLARE_API_TOKEN"];
+  const accountId = process.env["CLOUDFLARE_ACCOUNT_ID"];
+  if (!token || !accountId || process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] !== "true") throw new AiGatewayError(503, "Cloudflare Text desativado: exige conta Workers Free confirmada, sem plano pago ou créditos pré-pagos.", null, "cloudflare");
+  const text = request.parts.filter((part): part is Extract<ContentPart, { type: "text" }> => part.type === "text").map((part) => part.text).join("\n");
+  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/v1/chat/completions`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "@cf/meta/llama-3.2-3b-instruct", messages: [{ role: "system", content: request.system }, { role: "user", content: text }], temperature: 0, ...(request.maxOutputTokens ? { max_tokens: request.maxOutputTokens } : {}) }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw await responseError(response, "cloudflare");
+  const payload = await response.json() as { choices?: { message?: { content?: string } }[] };
+  const content = payload.choices?.[0]?.message?.content;
+  if (!content?.trim()) throw new AiGatewayError(502, "Cloudflare Workers AI retornou resposta vazia.", null, "cloudflare");
+  return content;
+}
+
 async function localChat(request: ChatRequest): Promise<string> {
   // A cloud model ID is never forwarded to the local server.
   const model = process.env["LOCAL_ANALYSIS_MODEL"] ?? "qwen2.5:7b-instruct";
@@ -198,7 +236,7 @@ async function localChat(request: ChatRequest): Promise<string> {
 async function runChatWithFallback(request: ChatRequest): Promise<string> {
   const providers = orderedProviders();
   if (!providers.length) {
-    throw new AiGatewayError(503, "Nenhum provedor gratuito de análise está configurado. Configure OpenRouter free, Gemini Free Tier explicitamente confirmado ou um servidor local Ollama compatível.");
+    throw new AiGatewayError(503, "Nenhum provedor gratuito de análise está configurado. Configure OpenRouter free, Gemini Free Tier, NVIDIA NIM Free Endpoint explicitamente confirmado ou um servidor local Ollama compatível.");
   }
 
   const available = providers.filter((provider) => stateFor(provider).cooldownUntil <= Date.now());
@@ -208,7 +246,7 @@ async function runChatWithFallback(request: ChatRequest): Promise<string> {
   for (const provider of candidates) {
     if (stateFor(provider).cooldownUntil > Date.now()) continue;
     try {
-      const result = provider === "openrouter" ? await openRouterChat(request) : provider === "gemini" ? await geminiChat(request) : await localChat(request);
+      const result = provider === "openrouter" ? await openRouterChat(request) : provider === "gemini" ? await geminiChat(request) : provider === "nvidia" ? await nvidiaChat(request) : provider === "cloudflare" ? await cloudflareChat(request) : await localChat(request);
       recordSuccess(provider);
       return result;
     } catch (error) {
@@ -258,15 +296,7 @@ function mimeType(format: string): string {
   }
 }
 
-export function getActiveAiProvider(): AiProviderName {
-  return orderedProviders()[0] ?? "local";
-}
-
-/** Test-only reset hook for deterministic provider fallback tests. */
-export function resetFreeProviderHealth(): void {
-  providerState.clear();
-  transcriptionProviderState.clear();
-}/**
+/**
  * Timestamped transcription uses independent free-tier endpoints, then local
  * Whisper. Cloud providers are opt-in because the account billing tier cannot
  * be inspected by this server. The explicit flags are a fail-closed guard.
@@ -301,6 +331,40 @@ async function groqTranscribe(params: { data: string; format: string; languageHi
   return { language: payload.language?.trim() || params.languageHint || null, segments };
 }
 
+async function cloudflareTranscribe(params: { data: string; format: string; languageHint: string | null; prompt: string }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
+  const token = process.env["CLOUDFLARE_API_TOKEN"];
+  const accountId = process.env["CLOUDFLARE_ACCOUNT_ID"];
+  if (!token || !accountId || process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] !== "true") {
+    throw new AiGatewayError(503, "Cloudflare Workers AI desativado: exige conta Workers Free confirmada, sem Workers Paid ou cobrança por créditos.", null, "cloudflare");
+  }
+  const bytes = Buffer.from(params.data, "base64");
+  if (bytes.byteLength > 25 * 1024 * 1024) throw new AiGatewayError(413, "Trecho excede 25 MB; divida o áudio antes de usar Cloudflare Workers AI.", null, "cloudflare");
+  const response = await fetch(`https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/@cf/openai/whisper-large-v3-turbo`, {
+    method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ audio: Array.from(bytes), task: "transcribe", ...(params.languageHint ? { language: params.languageHint } : {}), ...(params.prompt ? { initial_prompt: params.prompt.slice(0, 900) } : {}) }),
+    signal: AbortSignal.timeout(180_000),
+  });
+  if (!response.ok) throw await responseError(response, "cloudflare");
+  const envelope = await response.json() as { success?: boolean; result?: { text?: string; segments?: { start?: number; end?: number; text?: string }[]; vtt?: string; transcription_info?: { text?: string } }; errors?: { message?: string }[] };
+  const result = envelope.result ?? {};
+  let segments = (result.segments ?? []).map((segment) => ({ start: Number(segment.start ?? 0), end: Number(segment.end ?? 0), text: (segment.text ?? "").trim() }))
+    .filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start && segment.text);
+  if (!segments.length && result.vtt) {
+    const timestamp = /(\d{2}):(\d{2}):(\d{2})[.,](\d{3})\s+-->\s+(\d{2}):(\d{2}):(\d{2})[.,](\d{3})/g;
+    const toSeconds = (h: string, m: string, s: string, ms: string) => Number(h) * 3600 + Number(m) * 60 + Number(s) + Number(ms) / 1000;
+    const blocks = result.vtt.split(/\n\s*\n/);
+    for (const block of blocks) {
+      const match = timestamp.exec(block);
+      if (!match) continue;
+      const text = block.slice(match.index + match[0].length).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      if (text) segments.push({ start: toSeconds(match[1],match[2],match[3],match[4]), end: toSeconds(match[5],match[6],match[7],match[8]), text });
+      timestamp.lastIndex = 0;
+    }
+  }
+  if (!segments.length) throw new AiGatewayError(502, "Cloudflare Whisper não retornou segmentos com timestamps.", null, "cloudflare");
+  return { language: params.languageHint, segments };
+}
+
 async function localTranscribe(params: { data: string; format: string; languageHint: string | null; prompt: string }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
   if (!LOCAL_TRANSCRIPTION_URL) throw new AiGatewayError(503, "Whisper local não configurado.", null, "local");
   const form = new FormData();
@@ -329,15 +393,16 @@ export async function transcribeAudio(params: {
 }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
   const providers: TranscriptionProviderName[] = [
     ...(process.env["GROQ_API_KEY"] && process.env["GROQ_FREE_TIER_ONLY"] === "true" ? ["groq" as const] : []),
+    ...(process.env["CLOUDFLARE_API_TOKEN"] && process.env["CLOUDFLARE_ACCOUNT_ID"] && process.env["CLOUDFLARE_WORKERS_FREE_PLAN_ONLY"] === "true" ? ["cloudflare" as const] : []),
     ...(LOCAL_TRANSCRIPTION_URL ? ["local" as const] : []),
   ];
-  if (!providers.length) throw new AiGatewayError(503, "Transcrição gratuita indisponível. Configure GROQ_API_KEY + GROQ_FREE_TIER_ONLY=true após confirmar conta sem cobrança, ou Whisper local.");
+  if (!providers.length) throw new AiGatewayError(503, "Transcrição gratuita indisponível. Configure Groq, Cloudflare Workers AI Free (sem plano pago) ou Whisper local.");
   const errors: string[] = [];
   for (const provider of providers) {
     const state = transcriptionStateFor(provider);
     if (state.cooldownUntil > Date.now()) continue;
     try {
-      const result = provider === "groq" ? await groqTranscribe(params) : await localTranscribe(params);
+      const result = provider === "groq" ? await groqTranscribe(params) : provider === "cloudflare" ? await cloudflareTranscribe(params) : await localTranscribe(params);
       transcriptionProviderState.set(provider, { failures: 0, cooldownUntil: 0 });
       return result;
     } catch (error) {
@@ -352,3 +417,14 @@ export async function transcribeAudio(params: {
   throw new AiGatewayError(503, `Todos os provedores gratuitos de transcrição estão indisponíveis. O trecho atual permanece pendente e será retomado sem repetir os trechos concluídos. Nova tentativa em aproximadamente ${wait}s. ${errors.join(" | ")}`);
 }
 
+
+
+export function getActiveAiProvider(): AiProviderName {
+  return orderedProviders()[0] ?? "local";
+}
+
+/** Test-only reset hook for deterministic provider fallback tests. */
+export function resetFreeProviderHealth(): void {
+  providerState.clear();
+  transcriptionProviderState.clear();
+}

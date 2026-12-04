@@ -73,3 +73,60 @@ OpenRouter (one aggregator, not one provider per model), plus optional
 self-hosted inference. Cross-instance global quota accounting is not yet
 implemented, and account-specific quotas/billing state cannot be verified by
 the app.
+
+
+## Additional free AI provider routes
+
+This branch expands the capability router with two additional independent
+vendors, subject to explicit free-only operator opt-in:
+
+- **NVIDIA NIM:** text reasoning through the NVIDIA API Catalog endpoint
+  `https://integrate.api.nvidia.com/v1/chat/completions`. NVIDIA states that
+  Developer Program members have free API endpoint access for prototyping.
+  The app pins a single model ID and only enables this route when
+  `NVIDIA_NIM_FREE_ENDPOINT_ONLY=true` is explicitly set after confirming
+  that the selected model is currently labelled **Free Endpoint** in the
+  catalog. No arbitrary model override or paid model routing is supported.
+- **Cloudflare Workers AI:** Whisper Large v3 Turbo transcription is inserted
+  after Groq and before local Whisper. It requires a Cloudflare Workers **Free**
+  account, a Workers AI API token, and
+  `CLOUDFLARE_WORKERS_FREE_PLAN_ONLY=true`. Cloudflare documents a 10,000
+  Neurons/day free allocation; on Workers Free, requests beyond the free
+  allocation fail. Do not use a Workers Paid account, prepaid AI Gateway
+  credits, or paid-only models with this integration.
+
+New environment variables:
+
+```dotenv
+AI_PROVIDER_ORDER=gemini,nvidia,cloudflare,openrouter,local
+NVIDIA_API_KEY=
+NVIDIA_NIM_FREE_ENDPOINT_ONLY=false
+GROQ_API_KEY=
+GROQ_FREE_TIER_ONLY=false
+CLOUDFLARE_ACCOUNT_ID=
+CLOUDFLARE_API_TOKEN=
+CLOUDFLARE_WORKERS_FREE_PLAN_ONLY=false
+```
+
+Cloudflare transcription returns timed segments from Whisper's segment/VTT
+output. If a provider reaches a quota or fails, the current audio chunk moves
+to the next configured free route; completed chunks remain checkpointed.
+
+**Not included:** Cohere trial keys are limited to evaluation/prototyping and
+are not a recurring production entitlement. SambaNova's current official
+Plans page describes adding a payment method and purchasing credits for its
+Free plan, so it is not treated as a verified no-payment recurring API tier.
+Neither is enabled.
+
+Free-tier limits and endpoint labels can change. The flags are operator
+attestations; Vision Craft cannot remotely inspect billing status. Never set
+them unless the provider account is genuinely on the stated free tier with
+paid billing disabled.
+
+
+Cloudflare provider routes are task-specific. The same Workers Free account
+allocation is shared across its text, vision and transcription requests; the
+free quota is not multiplied by using multiple models. The app does not yet
+have a persistent, cross-instance Neurons ledger, so keep the account on the
+Workers Free plan where excess requests fail rather than switch to Workers
+Paid or prepaid credits.
