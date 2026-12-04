@@ -3,9 +3,10 @@
  *
  * Cloud text inference is restricted to OpenRouter's zero-priced free router.
  * Local inference is optional and never incurs an API charge.
- * Paid providers/models are deliberately not registered here.
+ * Only explicitly verified free-tier routes and optional local inference are registered.
  */
-export type AiProviderName = "openrouter" | "local";
+export type AiProviderName = "openrouter" | "gemini" | "local";
+type TranscriptionProviderName = "groq" | "local";
 
 export class AiGatewayError extends Error {
   status: number;
@@ -38,6 +39,9 @@ const providerState = new Map<AiProviderName, ProviderState>();
 const OPENROUTER_URL = "https://openrouter.ai/api/v1";
 const LOCAL_BASE_URL = (process.env["LOCAL_AI_BASE_URL"] ?? "http://127.0.0.1:11434/v1").replace(/\/$/, "");
 const LOCAL_TRANSCRIPTION_URL = (process.env["LOCAL_TRANSCRIPTION_BASE_URL"] ?? "").replace(/\/$/, "");
+const GEMINI_MODEL = "gemini-3.1-flash-lite";
+const GROQ_MODEL = "whisper-large-v3-turbo";
+const transcriptionProviderState = new Map<TranscriptionProviderName, ProviderState>();
 const DEFAULT_FREE_MODEL = "openrouter/free";
 const FREE_MODEL_PATTERN = /:free$/i;
 
@@ -56,10 +60,10 @@ function isProviderConfigured(provider: AiProviderName): boolean {
 }
 
 function orderedProviders(): AiProviderName[] {
-  const requested = (process.env["AI_PROVIDER_ORDER"] ?? "openrouter,local")
+  const requested = (process.env["AI_PROVIDER_ORDER"] ?? "gemini,openrouter,local")
     .split(",")
     .map((value) => value.trim().toLowerCase())
-    .filter((value): value is AiProviderName => value === "openrouter" || value === "local");
+    .filter((value): value is AiProviderName => value === "openrouter" || value === "gemini" || value === "local");
   return [...new Set(requested)].filter(isProviderConfigured);
 }
 
@@ -89,7 +93,7 @@ function freeModel(requested?: string): string {
   return model;
 }
 
-async function responseError(response: Response, provider: AiProviderName): Promise<AiGatewayError> {
+async function responseError(response: Response, provider: string): Promise<AiGatewayError> {
   const body = await response.text().catch(() => "");
   let message = body.slice(0, 400);
   let code: string | null = null;
@@ -138,6 +142,30 @@ async function openRouterChat(request: ChatRequest): Promise<string> {
   return content;
 }
 
+async function geminiChat(request: ChatRequest): Promise<string> {
+  const key = process.env["GEMINI_API_KEY"];
+  if (!key || process.env["GEMINI_FREE_TIER_ONLY"] !== "true") {
+    throw new AiGatewayError(503, "Gemini desativado: habilite apenas após confirmar que o projeto Google AI Studio permanece no nível gratuito e sem faturamento.", null, "gemini");
+  }
+  const text = request.parts.filter((part): part is Extract<ContentPart, { type: "text" }> => part.type === "text").map((part) => part.text).join("\n");
+  if (!text.trim()) throw new AiGatewayError(400, "A análise não contém texto para enviar.", null, "gemini");
+  const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(key)}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      systemInstruction: { parts: [{ text: request.system }] },
+      contents: [{ role: "user", parts: [{ text }] }],
+      generationConfig: { temperature: 0, ...(request.maxOutputTokens ? { maxOutputTokens: request.maxOutputTokens } : {}) },
+    }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw await responseError(response, "gemini");
+  const payload = await response.json() as { candidates?: { content?: { parts?: { text?: string }[] } }[] };
+  const content = payload.candidates?.[0]?.content?.parts?.map((part) => part.text ?? "").join("\n");
+  if (!content?.trim()) throw new AiGatewayError(502, "Gemini retornou uma resposta vazia.", null, "gemini");
+  return content;
+}
+
 async function localChat(request: ChatRequest): Promise<string> {
   // A cloud model ID is never forwarded to the local server.
   const model = process.env["LOCAL_ANALYSIS_MODEL"] ?? "qwen2.5:7b-instruct";
@@ -170,7 +198,7 @@ async function localChat(request: ChatRequest): Promise<string> {
 async function runChatWithFallback(request: ChatRequest): Promise<string> {
   const providers = orderedProviders();
   if (!providers.length) {
-    throw new AiGatewayError(503, "Nenhum provedor gratuito de análise está configurado. Configure OPENROUTER_API_KEY ou um servidor local Ollama compatível.");
+    throw new AiGatewayError(503, "Nenhum provedor gratuito de análise está configurado. Configure OpenRouter free, Gemini Free Tier explicitamente confirmado ou um servidor local Ollama compatível.");
   }
 
   const available = providers.filter((provider) => stateFor(provider).cooldownUntil <= Date.now());
@@ -180,7 +208,7 @@ async function runChatWithFallback(request: ChatRequest): Promise<string> {
   for (const provider of candidates) {
     if (stateFor(provider).cooldownUntil > Date.now()) continue;
     try {
-      const result = provider === "openrouter" ? await openRouterChat(request) : await localChat(request);
+      const result = provider === "openrouter" ? await openRouterChat(request) : provider === "gemini" ? await geminiChat(request) : await localChat(request);
       recordSuccess(provider);
       return result;
     } catch (error) {
@@ -230,22 +258,51 @@ function mimeType(format: string): string {
   }
 }
 
-/**
- * Audio transcription is intentionally local-only in this first free-only pass.
- * OpenRouter's free chat router does not promise timestamped audio transcription.
- * This preserves the pipeline's real timestamp contract and prevents accidental
- * use of a metered speech API.
- */
-export async function transcribeAudio(params: {
-  data: string;
-  format: string;
-  languageHint: string | null;
-  prompt: string;
-}): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
-  if (!LOCAL_TRANSCRIPTION_URL) {
-    throw new AiGatewayError(503, "Transcrição gratuita indisponível: configure LOCAL_TRANSCRIPTION_BASE_URL com um servidor local que exponha /audio/transcriptions (por exemplo, LocalAI ou um servidor Whisper compatível). Nenhuma API paga será chamada.");
-  }
+export function getActiveAiProvider(): AiProviderName {
+  return orderedProviders()[0] ?? "local";
+}
 
+/** Test-only reset hook for deterministic provider fallback tests. */
+export function resetFreeProviderHealth(): void {
+  providerState.clear();
+  transcriptionProviderState.clear();
+}/**
+ * Timestamped transcription uses independent free-tier endpoints, then local
+ * Whisper. Cloud providers are opt-in because the account billing tier cannot
+ * be inspected by this server. The explicit flags are a fail-closed guard.
+ */
+function transcriptionStateFor(provider: TranscriptionProviderName): ProviderState {
+  let state = transcriptionProviderState.get(provider);
+  if (!state) { state = { failures: 0, cooldownUntil: 0 }; transcriptionProviderState.set(provider, state); }
+  return state;
+}
+
+async function groqTranscribe(params: { data: string; format: string; languageHint: string | null; prompt: string }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
+  const key = process.env["GROQ_API_KEY"];
+  if (!key || process.env["GROQ_FREE_TIER_ONLY"] !== "true") throw new AiGatewayError(503, "Groq desativado: confirme no painel que a conta está no nível gratuito, sem faturamento ou cobrança automática.", null, "groq");
+  const bytes = Buffer.from(params.data, "base64");
+  if (bytes.byteLength > 25 * 1024 * 1024) throw new AiGatewayError(413, "Trecho excede o limite de 25 MB documentado para o nível gratuito do Groq.", null, "groq");
+  const form = new FormData();
+  form.append("file", new Blob([bytes], { type: mimeType(params.format) }), `vision-craft.${params.format}`);
+  form.append("model", GROQ_MODEL);
+  form.append("response_format", "verbose_json");
+  form.append("timestamp_granularities[]", "segment");
+  form.append("temperature", "0");
+  if (params.languageHint) form.append("language", params.languageHint);
+  if (params.prompt) form.append("prompt", params.prompt.slice(0, 900));
+  const response = await fetch("https://api.groq.com/openai/v1/audio/transcriptions", {
+    method: "POST", headers: { Authorization: `Bearer ${key}` }, body: form, signal: AbortSignal.timeout(120_000),
+  });
+  if (!response.ok) throw await responseError(response, "groq");
+  const payload = await response.json() as { language?: string; segments?: { start?: number; end?: number; text?: string }[] };
+  const segments = (payload.segments ?? []).map((segment) => ({ start: Number(segment.start ?? 0), end: Number(segment.end ?? 0), text: (segment.text ?? "").trim() }))
+    .filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start && segment.text);
+  if (!segments.length) throw new AiGatewayError(502, "Groq não retornou segmentos com timestamps.", null, "groq");
+  return { language: payload.language?.trim() || params.languageHint || null, segments };
+}
+
+async function localTranscribe(params: { data: string; format: string; languageHint: string | null; prompt: string }): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
+  if (!LOCAL_TRANSCRIPTION_URL) throw new AiGatewayError(503, "Whisper local não configurado.", null, "local");
   const form = new FormData();
   const bytes = Buffer.from(params.data, "base64");
   form.append("file", new Blob([bytes], { type: mimeType(params.format) }), `vision-craft.${params.format}`);
@@ -255,26 +312,43 @@ export async function transcribeAudio(params: {
   form.append("temperature", "0");
   if (params.languageHint) form.append("language", params.languageHint);
   if (params.prompt) form.append("prompt", params.prompt);
-
   const response = await fetch(`${LOCAL_TRANSCRIPTION_URL}/audio/transcriptions`, {
-    method: "POST",
-    headers: process.env["LOCAL_AI_API_KEY"] ? { Authorization: `Bearer ${process.env["LOCAL_AI_API_KEY"]}` } : {},
-    body: form,
+    method: "POST", headers: process.env["LOCAL_AI_API_KEY"] ? { Authorization: `Bearer ${process.env["LOCAL_AI_API_KEY"]}` } : {}, body: form,
+    signal: AbortSignal.timeout(120_000),
   });
   if (!response.ok) throw await responseError(response, "local");
-  const payload = (await response.json()) as { language?: string; segments?: { start?: number; end?: number; text?: string }[] };
-  const segments = (payload.segments ?? [])
-    .map((segment) => ({ start: Number(segment.start ?? 0), end: Number(segment.end ?? 0), text: (segment.text ?? "").trim() }))
+  const payload = await response.json() as { language?: string; segments?: { start?: number; end?: number; text?: string }[] };
+  const segments = (payload.segments ?? []).map((segment) => ({ start: Number(segment.start ?? 0), end: Number(segment.end ?? 0), text: (segment.text ?? "").trim() }))
     .filter((segment) => Number.isFinite(segment.start) && Number.isFinite(segment.end) && segment.end > segment.start && segment.text);
-  if (!segments.length) throw new AiGatewayError(502, "O modelo local não retornou segmentos de transcrição com timestamps.");
+  if (!segments.length) throw new AiGatewayError(502, "Whisper local não retornou segmentos com timestamps.", null, "local");
   return { language: payload.language?.trim() || params.languageHint || null, segments };
 }
 
-export function getActiveAiProvider(): AiProviderName {
-  return orderedProviders()[0] ?? "local";
+export async function transcribeAudio(params: {
+  data: string; format: string; languageHint: string | null; prompt: string;
+}): Promise<{ language: string | null; segments: { start: number; end: number; text: string }[] }> {
+  const providers: TranscriptionProviderName[] = [
+    ...(process.env["GROQ_API_KEY"] && process.env["GROQ_FREE_TIER_ONLY"] === "true" ? ["groq" as const] : []),
+    ...(LOCAL_TRANSCRIPTION_URL ? ["local" as const] : []),
+  ];
+  if (!providers.length) throw new AiGatewayError(503, "Transcrição gratuita indisponível. Configure GROQ_API_KEY + GROQ_FREE_TIER_ONLY=true após confirmar conta sem cobrança, ou Whisper local.");
+  const errors: string[] = [];
+  for (const provider of providers) {
+    const state = transcriptionStateFor(provider);
+    if (state.cooldownUntil > Date.now()) continue;
+    try {
+      const result = provider === "groq" ? await groqTranscribe(params) : await localTranscribe(params);
+      transcriptionProviderState.set(provider, { failures: 0, cooldownUntil: 0 });
+      return result;
+    } catch (error) {
+      const normalized = error instanceof AiGatewayError ? error : new AiGatewayError(502, String(error), null, provider);
+      state.failures += 1;
+      state.cooldownUntil = Date.now() + cooldownMs(normalized.status) * Math.min(state.failures, 5);
+      errors.push(`${provider}: ${normalized.message}`);
+    }
+  }
+  const retryAt = Math.min(...providers.map((provider) => transcriptionStateFor(provider).cooldownUntil).filter((value) => value > Date.now()));
+  const wait = Number.isFinite(retryAt) ? Math.max(1, Math.ceil((retryAt - Date.now()) / 1000)) : 60;
+  throw new AiGatewayError(503, `Todos os provedores gratuitos de transcrição estão indisponíveis. O trecho atual permanece pendente e será retomado sem repetir os trechos concluídos. Nova tentativa em aproximadamente ${wait}s. ${errors.join(" | ")}`);
 }
 
-/** Test-only reset hook for deterministic provider fallback tests. */
-export function resetFreeProviderHealth(): void {
-  providerState.clear();
-}

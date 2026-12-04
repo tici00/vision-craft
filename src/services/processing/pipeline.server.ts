@@ -594,16 +594,21 @@ async function runTranscribing(job: Row): Promise<Row> {
       }
 
       if (lastError) {
+        const detail = lastError instanceof Error ? lastError.message : String(lastError);
+        const waitingForFreeProviders = lastError instanceof AiGatewayError
+          && lastError.status === 503
+          && lastError.message.includes("Todos os provedores gratuitos");
+        if (waitingForFreeProviders) {
+          // Quota/cooldown exhaustion is not a failed transcription attempt.
+          // Release the attempt count so the same chunk can resume after cooldown.
+          attempts[key] = priorAttempts;
+          await persistTranscript({ status: "partial", active_chunk_index: null, error_message: detail });
+          throw lastError;
+        }
         // Persist everything already transcribed before failing the stage.
-        await persistTranscript({
-          status: "error",
-          active_chunk_index: chunk.index,
-          error_message: lastError instanceof Error ? lastError.message : String(lastError),
-        });
+        await persistTranscript({ status: "error", active_chunk_index: chunk.index, error_message: detail });
         throw new Error(
-          `Falha ao transcrever o trecho ${chunk.index + 1}/${plan.length} do áudio: ${
-            lastError instanceof Error ? lastError.message : "erro desconhecido"
-          }. Os trechos já transcritos foram preservados; execute novamente para continuar.`,
+          `Falha ao transcrever o trecho ${chunk.index + 1}/${plan.length} do áudio: ${detail}. Os trechos já transcritos foram preservados; execute novamente para continuar.`,
         );
       }
 
@@ -763,11 +768,37 @@ async function runAnalyzingVideo(job: Row): Promise<Row> {
     return updateJob(job.id, { status: "running", stage: "analyzing_video", progress: STAGE_PROGRESS.analyzing_video, current_step: STAGE_LABEL.analyzing_video, stage_message: message });
   }
   const frames = await getVisionFrameJobFrames(workerJobId);
-  const result = await analyzeVideoFrames(frames, { description: request.context.description, mainActivity: request.context.mainActivity, contentTypes: request.context.contentTypes });
-  const nextPayload = { ...workerPayload, visualAnalysis: { status: "completed", workerJobId, intervalSeconds, frameTimestamps: frames.map((frame) => frame.timestampSeconds), result } };
-  const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: nextPayload as unknown as Row, worker_stage: "visual_analysis_completed" }).eq("id", job.id);
-  if (error) throw new Error(error.message);
-  return moveTo(job, "scoring_segments", { steps: { analyzing_video: "done", combining_signals: "done" }, message: "Análise visual concluída: " + result.framesAnalyzed + " frames examinados e " + result.visualEvents.length + " evento(s) identificado(s) pelo modelo local " + result.model + "." });
+  const batchSize = 2;
+  const batchCount = Math.ceil(frames.length / batchSize);
+  const savedBatches = Array.isArray(existing?.completedBatches) ? existing.completedBatches as { index: number; provider: string; model: string; framesAnalyzed: number; visualEvents: unknown[]; sceneChanges: number[] }[] : [];
+  const completedIndexes = new Set(savedBatches.map((batch) => batch.index));
+  const nextIndex = Array.from({ length: batchCount }, (_, index) => index).find((index) => !completedIndexes.has(index));
+  if (nextIndex !== undefined) {
+    const batch = frames.slice(nextIndex * batchSize, (nextIndex + 1) * batchSize);
+    const result = await analyzeVideoFrames(batch, { description: request.context.description, mainActivity: request.context.mainActivity, contentTypes: request.context.contentTypes });
+    const nextBatches = [...savedBatches, { index: nextIndex, provider: result.provider, model: result.model, framesAnalyzed: result.framesAnalyzed, visualEvents: result.visualEvents, sceneChanges: result.sceneChanges }];
+    const checkpoint = { ...workerPayload, visualAnalysis: { ...existing, status: "analyzing", workerJobId, intervalSeconds, frameTimestamps: frames.map((frame) => frame.timestampSeconds), completedBatches: nextBatches, batchCount, lastBatchAt: new Date().toISOString() } };
+    const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: checkpoint as unknown as Row, worker_stage: "visual_batch_" + (nextIndex + 1) + "_of_" + batchCount }).eq("id", job.id);
+    if (error) throw new Error(error.message);
+    const doneCount = nextBatches.length;
+    const progress = Math.min(60, Math.round(STAGE_PROGRESS.analyzing_video + (doneCount / Math.max(1, batchCount)) * 8));
+    if (doneCount < batchCount) {
+      return updateJob(job.id, { status: "running", stage: "analyzing_video", progress, current_step: STAGE_LABEL.analyzing_video, stage_message: `Analisando imagens: lote ${doneCount}/${batchCount} salvo (${result.provider}). Os lotes anteriores foram preservados.` });
+    }
+    const combined = {
+      provider: "multi-provider" as const,
+      model: [...new Set(nextBatches.map((item) => item.model))].join(", "),
+      framesAnalyzed: nextBatches.reduce((sum, item) => sum + item.framesAnalyzed, 0),
+      analyzedAt: new Date().toISOString(),
+      visualEvents: nextBatches.flatMap((item) => item.visualEvents) as { startSeconds: number; endSeconds: number; kind: "scene_change" | "screen_activity" | "on_screen_text" | "game_event" | "other"; description: string; intensity: number | null }[],
+      sceneChanges: nextBatches.flatMap((item) => item.sceneChanges),
+    };
+    const completePayload = { ...workerPayload, visualAnalysis: { status: "completed", workerJobId, intervalSeconds, frameTimestamps: frames.map((frame) => frame.timestampSeconds), completedBatches: nextBatches, result: combined } };
+    const { error: saveError } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: completePayload as unknown as Row, worker_stage: "visual_analysis_completed" }).eq("id", job.id);
+    if (saveError) throw new Error(saveError.message);
+    return moveTo(job, "scoring_segments", { steps: { analyzing_video: "done", combining_signals: "done" }, message: `Análise visual concluída: ${combined.framesAnalyzed} frames em ${batchCount} lotes, com fallback entre provedores gratuitos.` });
+  }
+  throw new AiGatewayError(503, "Análise visual sem lotes pendentes, mas o checkpoint não foi finalizado. Execute novamente para reconciliar o progresso.");
 }
 
 async function runScoringSegments(job: Row): Promise<Row> {
@@ -1320,7 +1351,7 @@ export async function advanceJob(jobId: string): Promise<JobSnapshot> {
     // Provider exhaustion is a pause, not a terminal processing failure.
     // The heartbeat is scheduled so the existing job sweeper naturally resumes
     // this exact stage after the earliest provider cooldown expires.
-    if (error instanceof AiGatewayError && error.status === 503 && message.includes("Todos os provedores gratuitos estão indisponíveis")) {
+    if (error instanceof AiGatewayError && error.status === 503 && message.includes("Todos os provedores gratuitos")) {
       const waitMatch = message.match(/aproximadamente (\d+)s/i);
       const waitSeconds = Math.max(30, Number(waitMatch?.[1] ?? 90));
       const retryAt = Date.now() + waitSeconds * 1000;
