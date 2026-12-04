@@ -1,9 +1,5 @@
--- Generated clips stay in a private bucket, but the app needs SELECT access
--- to create short-lived signed URLs for browser playback/download.
+-- Public read policies were intentionally retired.
+-- The 20261204190000_add_user_ownership_and_private_storage migration
+-- creates owner-scoped authenticated access for generated-clips instead.
+DROP POLICY IF EXISTS "Open read generated clips" ON storage.objects;
 DROP POLICY IF EXISTS "Allow generated clips signed reads" ON storage.objects;
-
-CREATE POLICY "Allow generated clips signed reads"
-ON storage.objects
-FOR SELECT
-TO anon, authenticated
-USING (bucket_id = 'generated-clips');
