@@ -103,3 +103,25 @@ Official references checked:
 - Groq speech-to-text pricing and file limits: https://console.groq.com/docs/speech-to-text
 
 Important implementation consequence: Google is currently one independently verified cloud provider across multiple capabilities, not multiple independent providers. The application must not describe cloud routing as multi-provider until a second independent provider has a verified $0-only inference path for the same capability. Local self-hosted inference can be offered as an additional user-hosted option, but it is not a second cloud provider and its compute cost is borne by the user.
+
+## Media-worker audit — 2026-12-04
+
+The connected repository `tici00/vision-craft-worker` was inspected directly.
+
+- Authentication is consistent: both services use `VIDEO_WORKER_TOKEN` and the `x-worker-token` header.
+- The worker's `src/services/job-store.ts` stores jobs in a process-local `Map`.
+- `src/services/render-job.ts` stores source signed URLs in another process-local `Map`.
+- The worker README explicitly says that job state and output storage are not persistent and that a process restart loses in-flight job state.
+- The Dockerfile creates `/tmp/vision-craft`; no Render persistent-disk mount or durable database adapter is defined in the repository.
+- The worker serializes render jobs in one in-process promise queue and renders clips sequentially. This avoids CPU contention but does not provide distributed concurrency or restart recovery.
+
+Therefore, the app's persisted worker job ID is not sufficient to guarantee render recovery. A restart can make the job ID return 404, and any completed output files still held only on the worker's ephemeral filesystem may also be lost. The app can recreate a missing job from its persisted clip ranges and source URL, but it cannot recover output files that were never copied into Supabase storage.
+
+Required worker hardening before claiming restart-safe long-video rendering:
+1. persist job state and source URL (or a renewable source reference) in durable storage;
+2. persist completed clip outputs outside ephemeral container storage, or upload each completed output to durable storage immediately;
+3. make job creation idempotent using an app-supplied stable idempotency key;
+4. recover queued/running jobs on process startup and reconcile interrupted clips;
+5. expose persistence/recovery readiness in `/health`, so the app can distinguish a healthy FFmpeg process from a restart-safe worker.
+
+Do not solve this by adding a local JSON file alone: without a confirmed persistent disk mount, that file would also be ephemeral on Render. Do not switch the active deployment to a new persistence backend until its durable storage and secrets are actually provisioned.
