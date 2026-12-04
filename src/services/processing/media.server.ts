@@ -60,7 +60,10 @@ export async function storeClipFromUrl(
   storagePath: string,
   downloadUrl: string,
 ): Promise<{ path: string; sizeBytes: number }> {
-  const response = await fetch(downloadUrl);
+  const workerToken = process.env["VIDEO_WORKER_TOKEN"];
+  const response = await fetch(downloadUrl, {
+    headers: workerToken ? { "x-worker-token": workerToken } : {},
+  });
   if (!response.ok) {
     throw new Error(
       `Não foi possível baixar o corte gerado pelo serviço de mídia (${response.status}).`,
