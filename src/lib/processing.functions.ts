@@ -1,4 +1,5 @@
 import { createServerFn } from "@tanstack/react-start";
+import { requireSupabaseAuth } from "@/integrations/supabase/auth-middleware";
 
 /**
  * Server boundary for the real processing pipeline.
@@ -22,7 +23,15 @@ export const startProcessing = createServerFn({ method: "POST" })
     if (!jobId || !/^[0-9a-f-]{36}$/i.test(jobId)) throw new Error("jobId inválido.");
     return { jobId };
   })
-  .handler(async ({ data }) => {
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ data, context }) => {
+    const { data: job, error } = await context.supabase
+      .from("processing_jobs")
+      .select("id")
+      .eq("id", data.jobId)
+      .maybeSingle();
+    if (error || !job) throw new Error("Job não encontrado ou acesso não autorizado.");
+
     const { runJob } = await import("@/services/processing/runner.server");
 
     const result = await runJob(data.jobId, KICKOFF_BUDGET_MS);
@@ -47,8 +56,29 @@ export const getProcessingCapabilities = createServerFn({ method: "GET" }).handl
 });
 
 export const getClipPlaybackUrl = createServerFn({ method: "POST" })
-  .inputValidator((input: { storagePath: string }) => ({ storagePath: input.storagePath }))
-  .handler(async ({ data }) => {
+  .inputValidator((input: { storagePath: string }) => {
+    const storagePath = input?.storagePath?.trim();
+    if (
+      !storagePath ||
+      storagePath.length > 1024 ||
+      storagePath.startsWith("/") ||
+      storagePath.split("/").some((part) => part === "." || part === "..")
+    ) {
+      throw new Error("storagePath inválido.");
+    }
+    const projectId = storagePath.split("/")[0];
+    if (!/^[0-9a-f-]{36}$/i.test(projectId)) throw new Error("storagePath inválido.");
+    return { storagePath, projectId };
+  })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ data, context }) => {
+    const { data: project, error } = await context.supabase
+      .from("projects")
+      .select("id")
+      .eq("id", data.projectId)
+      .maybeSingle();
+    if (error || !project) throw new Error("Projeto não encontrado ou acesso não autorizado.");
+
     const { createSignedClipUrl } = await import("@/services/processing/media.server");
     return { url: await createSignedClipUrl(data.storagePath) };
   });
