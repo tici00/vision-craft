@@ -15,7 +15,7 @@ import { createFileRoute } from "@tanstack/react-router";
  * with a wall-clock budget below pg_net's 55s timeout; each stage persists its
  * own result, so the next minute's run resumes exactly where this one stopped.
  *
- * Auth: the caller must present the private worker token. The token lives only
+ * Auth: the caller must present the dedicated private runner token. The token lives only
  * in server env and is never returned in a response.
  */
 export const Route = createFileRoute("/api/public/hooks/process-jobs")({
@@ -23,7 +23,7 @@ export const Route = createFileRoute("/api/public/hooks/process-jobs")({
     handlers: {
       POST: async ({ request }) => {
         const expected =
-          process.env["RUNNER_CRON_TOKEN"] ?? process.env["VIDEO_WORKER_TOKEN"] ?? "";
+          process.env["RUNNER_CRON_TOKEN"] ?? "";
 
         if (!expected) {
           return Response.json({ error: "Runner token não configurado." }, { status: 500 });
