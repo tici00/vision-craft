@@ -88,8 +88,8 @@ function mapRenderPayload(
 async function getRenderJob(jobId: string): Promise<RenderJobStatus> {
   return workerRequest<RenderJobStatus>(`/render-jobs/${encodeURIComponent(jobId)}`, {
     method: "GET",
-    timeoutMs: 90 * 1000,
-    retries: 2,
+    timeoutMs: 8 * 1000,
+    retries: 0,
     diagnostics: {
       stage: "render-job-status",
       jobId,
@@ -143,8 +143,8 @@ async function retryRenderJobWithFreshSource(
     method: "POST",
     contentType: "application/json",
     body: JSON.stringify({ videoUrl: sourceUrl }),
-    timeoutMs: 90 * 1000,
-    retries: 1,
+    timeoutMs: 10 * 1000,
+    retries: 0,
     diagnostics: {
       stage: "render-job-refresh-source",
       jobId,
