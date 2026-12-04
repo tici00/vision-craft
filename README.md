@@ -24,27 +24,37 @@ Implement the initial MVP with real functionality for: create project, list proj
 
 Important: start the app in the projects area. Provide realistic empty states and loading states. If you use mock/demo results for the first build, clearly separate them from the real processing layer so they can be swapped later without refactoring the UI.
 
-This project was built with [Lovable](https://lovable.dev).
+## Development and GitHub workflow
 
-## Build with Lovable
+This project is developed and maintained directly in GitHub. Lovable is not part
+of the current development or deployment workflow.
 
-Continue developing this project in the [Lovable editor](https://lovable.dev/projects/7bb8cffc-14e9-47fb-b4d2-507bced08ded).
+### Local development
 
-- **Ship faster**: describe what you want to build and Lovable handles the code.
-- **Stay in sync**: every change made in Lovable is committed straight to this repository.
-- **Full ownership**: this code is yours. Push to `main` on GitHub and your changes sync back into Lovable, ready for your next prompt.
-
-## Development
-
-Prefer working locally? You need Node.js and npm — [install with nvm](https://github.com/nvm-sh/nvm#installing-and-updating).
+Requirements: Bun (the repository uses `bun.lock`).
 
 ```sh
-git clone <this-repository-url>
-cd <repository-name>
-npm i
-npm run dev
+git clone https://github.com/tici00/vision-craft.git
+cd vision-craft
+cp .env.example .env.local
+bun install --frozen-lockfile
+bun run dev
 ```
 
+Fill in `.env.local` with the required Supabase values before running the app.
+Never commit `.env.local` or real credentials.
+
+### GitHub Actions
+
+The `Independent Build` workflow runs tests and a production build on pushes
+to `main` and pull requests. Repository Variables provide only the public
+Supabase URL and publishable key at build time. The Supabase service-role key
+is a server-only secret and must never be exposed to client bundles.
+
+The GitHub Actions secret `SUPABASE_SERVICE_ROLE_KEY` is available to trusted
+workflow steps, but storing it in GitHub does not create a running application
+server. A deployment/runtime host still needs to be selected and configured
+before the full-stack app can be used online.
 
 ## Free-only AI provider routing
 
