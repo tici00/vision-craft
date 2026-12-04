@@ -44,3 +44,32 @@ cd <repository-name>
 npm i
 npm run dev
 ```
+
+
+## Free-only AI provider routing
+
+Implemented capability routes:
+- Text: Gemini 3.1 Flash-Lite → OpenRouter free route → optional local model.
+- Timestamped transcription: Groq Whisper large-v3-turbo → optional local Whisper.
+- Visual analysis: Gemini vision → optional local vision model.
+
+Cloud providers are opt-in via `GEMINI_FREE_TIER_ONLY=true` and
+`GROQ_FREE_TIER_ONLY=true`, alongside their API keys. These flags are operator
+attestations, not automatic billing checks: enable them only after confirming
+the Google/Groq account is on its free tier with no billing or automatic paid
+overage. Do not attach a payment method to credentials intended to remain
+free-only. Google states free-tier Gemini content may be used to improve its
+products; do not send sensitive material through that route.
+
+Groq transcription uses timestamped `verbose_json` and rejects files above
+the documented 25 MB free-tier limit. Audio chunks are checkpointed
+individually; visual analysis is checkpointed in two-frame batches. Provider
+failure switches to the next eligible provider for the pending chunk/batch,
+without repeating completed work. If all eligible providers fail, processing
+pauses rather than using a paid API.
+
+The currently implemented independent vendors are Google, Groq and
+OpenRouter (one aggregator, not one provider per model), plus optional
+self-hosted inference. Cross-instance global quota accounting is not yet
+implemented, and account-specific quotas/billing state cannot be verified by
+the app.
