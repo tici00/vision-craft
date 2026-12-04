@@ -1,13 +1,5 @@
--- Final safety net for rendered clip playback/download.
--- Preview and Download use short-lived signed URLs from the generated-clips bucket.
--- Signed URL creation requires SELECT access on storage.objects.
-DO $$
-BEGIN
-  DROP POLICY IF EXISTS "Open read generated clips" ON storage.objects;
-
-  CREATE POLICY "Open read generated clips"
-    ON storage.objects
-    FOR SELECT
-    TO anon, authenticated
-    USING (bucket_id = 'generated-clips');
-END $$;
+-- Public read policies were intentionally retired.
+-- The 20261204190000_add_user_ownership_and_private_storage migration
+-- creates owner-scoped authenticated access for generated-clips instead.
+DROP POLICY IF EXISTS "Open read generated clips" ON storage.objects;
+DROP POLICY IF EXISTS "Allow generated clips signed reads" ON storage.objects;
