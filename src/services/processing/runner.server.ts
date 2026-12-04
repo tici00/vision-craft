@@ -108,6 +108,13 @@ export async function runJob(jobId: string, budgetMs = RUN_BUDGET_MS): Promise<R
       // after the provider cooldown window has elapsed.
       return { jobId, claimed: true, steps, snapshot, reason: "waiting" };
     }
+    if (snapshot.waitingForWorker) {
+      // The worker owns the long-running download/extraction. Release the app
+      // lease now so the next scheduled sweep can poll once, instead of
+      // hammering the worker repeatedly inside this invocation.
+      await releaseLease(jobId);
+      return { jobId, claimed: true, steps, snapshot, reason: "waiting" };
+    }
     if (Date.now() >= deadline) break;
   }
 

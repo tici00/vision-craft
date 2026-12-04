@@ -503,7 +503,7 @@ export async function extractVideoFrames(params: {
   maxFrames?: number;
 }): Promise<ExtractedVideoFrame[]> {
   const maxFrames = Math.max(1, Math.min(12, Math.floor(params.maxFrames ?? 12)));
-  const intervalSeconds = Math.max(5, Math.min(300, Math.floor(params.intervalSeconds)));
+  const intervalSeconds = Math.max(5, Math.min(3600, Math.floor(params.intervalSeconds)));
   const payload = await workerRequest<{
     ok?: boolean;
     error?: string;
@@ -519,6 +519,61 @@ export async function extractVideoFrames(params: {
     throw new WorkerError(502, "/extract-frames", payload.error ?? "O serviço de mídia não retornou frames.");
   }
   return payload.frames.slice(0, maxFrames);
+}
+
+
+/* ------------------------------------------------------- async visual frames */
+
+export interface VisionFrameJobStatus {
+  ok?: boolean;
+  job?: {
+    id?: string;
+    status?: "queued" | "downloading" | "extracting" | "completed" | "failed";
+    progress?: number;
+    error?: string;
+    frames?: { fileName: string; timestampSeconds: number }[];
+  };
+}
+
+export async function createVisionFrameJob(params: {
+  sourceUrl: string;
+  intervalSeconds: number;
+  maxFrames?: number;
+  requestKey: string;
+}): Promise<string> {
+  const maxFrames = Math.max(1, Math.min(12, Math.floor(params.maxFrames ?? 12)));
+  const intervalSeconds = Math.max(5, Math.min(3600, Math.floor(params.intervalSeconds)));
+  const payload = await workerRequest<{ ok?: boolean; jobId?: string; error?: string }>("/frame-jobs", {
+    method: "POST",
+    contentType: "application/json",
+    body: JSON.stringify({ videoUrl: params.sourceUrl, intervalSeconds, maxFrames, requestKey: params.requestKey }),
+    timeoutMs: 90 * 1000,
+    diagnostics: { stage: "create-vision-frame-job", maxFrames, intervalSeconds },
+  });
+  if (!payload.ok || !payload.jobId) {
+    throw new WorkerError(502, "/frame-jobs", payload.error ?? "O serviço de mídia não criou o job visual.");
+  }
+  return payload.jobId;
+}
+
+export async function getVisionFrameJob(jobId: string): Promise<VisionFrameJobStatus> {
+  return workerRequest<VisionFrameJobStatus>(`/frame-jobs/${encodeURIComponent(jobId)}`, {
+    method: "GET",
+    timeoutMs: 90 * 1000,
+    retries: 2,
+    diagnostics: { stage: "vision-frame-job-status", jobId },
+  });
+}
+
+export async function getVisionFrameJobFrames(jobId: string): Promise<ExtractedVideoFrame[]> {
+  const payload = await workerRequest<{ ok?: boolean; error?: string; frames?: ExtractedVideoFrame[] }>(
+    `/frame-jobs/${encodeURIComponent(jobId)}/frames`,
+    { method: "GET", timeoutMs: 90 * 1000, retries: 2, diagnostics: { stage: "vision-frame-job-frames", jobId } },
+  );
+  if (!payload.ok || !Array.isArray(payload.frames) || payload.frames.length === 0) {
+    throw new WorkerError(502, `/frame-jobs/${jobId}/frames`, payload.error ?? "O serviço de mídia não retornou frames.");
+  }
+  return payload.frames.slice(0, 12);
 }
 
 /* ---------------------------------------------------------- async render jobs */

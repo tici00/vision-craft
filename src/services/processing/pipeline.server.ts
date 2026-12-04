@@ -31,7 +31,9 @@ import {
   WORKER_SETUP_MESSAGE,
   checkWorkerHealth,
   extractAudio,
-  extractVideoFrames,
+  createVisionFrameJob,
+  getVisionFrameJob,
+  getVisionFrameJobFrames,
   getWorkerConfig,
   isWorkerConfigured,
   renderClips,
@@ -74,6 +76,7 @@ export interface JobSnapshot {
   errorMessage: string | null;
   finished: boolean;
   waitingForProvider?: boolean;
+  waitingForWorker?: boolean;
 }
 
 const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
@@ -121,6 +124,10 @@ async function loadJob(jobId: string): Promise<Row> {
 }
 
 function snapshot(job: Row): JobSnapshot {
+  const workerPayload = (job.worker_payload && typeof job.worker_payload === "object"
+    ? job.worker_payload
+    : {}) as Record<string, unknown>;
+  const visualAnalysis = workerPayload.visualAnalysis as { status?: string } | undefined;
   return {
     jobId: job.id,
     projectId: job.project_id,
@@ -132,6 +139,7 @@ function snapshot(job: Row): JobSnapshot {
     errorMessage: job.error_message ?? null,
     finished: ["completed", "cancelled", "error"].includes(job.status),
     waitingForProvider: String(job.stage_message ?? "").startsWith("Aguardando provedor gratuito:"),
+    waitingForWorker: ["queued", "downloading", "extracting"].includes(String(visualAnalysis?.status)),
   };
 }
 
@@ -165,7 +173,6 @@ async function moveTo(
     current_step: STAGE_LABEL[stage] ?? job.current_step,
     stage_message: options.message ?? null,
     steps,
-    waiting_for_worker: false,
     started_at: job.started_at ?? new Date().toISOString(),
     ...(stage === "completed" ? { finished_at: new Date().toISOString() } : {}),
     logs: await appendLog(job, options.message ?? STAGE_LABEL[stage] ?? stage),
@@ -195,7 +202,6 @@ async function failJob(job: Row, stage: AnalysisStage, message: string): Promise
     error_message: message,
     stage_message: message,
     finished_at: new Date().toISOString(),
-    waiting_for_worker: false,
     steps: withSteps((job.steps ?? []) as ProcessingStep[], { [stageStepKey(stage)]: "error" }),
     logs: await appendLog(job, `Falha: ${message}`),
   });
@@ -720,49 +726,48 @@ async function runTranscribing(job: Row): Promise<Row> {
 
 async function runAnalyzingVideo(job: Row): Promise<Row> {
   const request = await requestPayload(job);
-  if (!isWorkerConfigured()) {
-    throw new Error("Análise visual indisponível: configure o serviço de mídia para extrair frames reais do vídeo. Nenhum resultado visual será simulado.");
-  }
-
-  const workerPayload = (job.worker_payload && typeof job.worker_payload === "object"
-    ? job.worker_payload
-    : {}) as Record<string, unknown>;
+  if (!isWorkerConfigured()) throw new Error("Análise visual indisponível: configure o worker com armazenamento persistente.");
+  const workerPayload = (job.worker_payload && typeof job.worker_payload === "object" ? job.worker_payload : {}) as Record<string, unknown>;
   const existing = workerPayload.visualAnalysis as Record<string, unknown> | undefined;
-  if (existing?.status === "completed" && existing.result) {
-    return moveTo(job, "scoring_segments", {
-      steps: { analyzing_video: "done", combining_signals: "done" },
-      message: "Análise visual recuperada do checkpoint persistido; nenhum frame foi reprocessado.",
-    });
-  }
-
+  if (existing?.status === "completed" && existing.result) return moveTo(job, "scoring_segments", { steps: { analyzing_video: "done", combining_signals: "done" }, message: "Análise visual recuperada do checkpoint persistido." });
+  let workerJobId = typeof existing?.workerJobId === "string" ? existing.workerJobId : null;
   const duration = Number(request.sourceVideo.durationSeconds ?? 0);
-  const intervalSeconds = Math.max(5, Math.min(300, Math.ceil(duration > 0 ? duration / 12 : 30)));
-  const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 12 * 3600);
-  const frames = await extractVideoFrames({ sourceUrl, intervalSeconds, maxFrames: 12 });
-  const result = await analyzeVideoFrames(frames, {
-    description: request.context.description,
-    mainActivity: request.context.mainActivity,
-    contentTypes: request.context.contentTypes,
-  });
-
-  const nextPayload = {
-    ...workerPayload,
-    visualAnalysis: {
-      status: "completed",
-      intervalSeconds,
-      frameTimestamps: frames.map((frame) => frame.timestampSeconds),
-      result,
-    },
-  };
-  const { error } = await supabaseAdmin.from("processing_jobs")
-    .update({ worker_payload: nextPayload as unknown as Row, worker_stage: "visual_analysis_completed" })
-    .eq("id", job.id);
+  const intervalSeconds = Math.max(5, Math.min(3600, Math.ceil(duration > 0 ? duration / 12 : 30)));
+  if (!workerJobId) {
+    const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 7 * 24 * 3600);
+    workerJobId = await createVisionFrameJob({ sourceUrl, intervalSeconds, maxFrames: 12, requestKey: job.id });
+    const checkpoint = { ...workerPayload, visualAnalysis: { status: "queued", workerJobId, workerAttempts: Number(existing?.workerAttempts ?? 0) + 1, intervalSeconds, createdAt: new Date().toISOString() } };
+    const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: checkpoint as unknown as Row, worker_stage: "visual_frames_queued" }).eq("id", job.id);
+    if (error) throw new Error(error.message);
+  }
+  const workerResult = await getVisionFrameJob(workerJobId);
+  const workerJob = workerResult.job;
+  if (!workerJob) throw new Error("O serviço de mídia não retornou o estado do job visual.");
+  if (workerJob.status === "failed") {
+    const attempts = Number(existing?.workerAttempts ?? 1);
+    if (attempts >= 3) {
+      throw new Error("A extração visual falhou após " + attempts + " tentativas: " + (workerJob.error ?? "erro desconhecido"));
+    }
+    const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 7 * 24 * 3600);
+    workerJobId = await createVisionFrameJob({ sourceUrl, intervalSeconds, maxFrames: 12, requestKey: `${job.id}:retry:${attempts + 1}` });
+    const checkpoint = { ...workerPayload, visualAnalysis: { status: "queued", workerJobId, workerAttempts: attempts + 1, intervalSeconds, createdAt: new Date().toISOString(), previousError: workerJob.error ?? null } };
+    const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: checkpoint as unknown as Row, worker_stage: "visual_frames_retry_queued" }).eq("id", job.id);
+    if (error) throw new Error(error.message);
+    return updateJob(job.id, { status: "running", stage: "analyzing_video", progress: STAGE_PROGRESS.analyzing_video, current_step: STAGE_LABEL.analyzing_video, stage_message: "Falha transitória na extração visual; nova tentativa " + (attempts + 1) + "/3 enviada ao worker." });
+  }
+  if (workerJob.status !== "completed") {
+    const message = workerJob.status === "downloading" ? "Baixando o vídeo uma vez para análise visual." : workerJob.status === "extracting" ? "Extraindo frames em segundo plano." : "Tarefa de extração visual na fila.";
+    const checkpoint = { ...workerPayload, visualAnalysis: { status: workerJob.status, workerJobId, workerAttempts: Number(existing?.workerAttempts ?? 1), intervalSeconds, progress: workerJob.progress ?? 0 } };
+    const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: checkpoint as unknown as Row, worker_stage: "visual_frames_" + workerJob.status }).eq("id", job.id);
+    if (error) throw new Error(error.message);
+    return updateJob(job.id, { status: "running", stage: "analyzing_video", progress: STAGE_PROGRESS.analyzing_video, current_step: STAGE_LABEL.analyzing_video, stage_message: message });
+  }
+  const frames = await getVisionFrameJobFrames(workerJobId);
+  const result = await analyzeVideoFrames(frames, { description: request.context.description, mainActivity: request.context.mainActivity, contentTypes: request.context.contentTypes });
+  const nextPayload = { ...workerPayload, visualAnalysis: { status: "completed", workerJobId, intervalSeconds, frameTimestamps: frames.map((frame) => frame.timestampSeconds), result } };
+  const { error } = await supabaseAdmin.from("processing_jobs").update({ worker_payload: nextPayload as unknown as Row, worker_stage: "visual_analysis_completed" }).eq("id", job.id);
   if (error) throw new Error(error.message);
-
-  return moveTo(job, "scoring_segments", {
-    steps: { analyzing_video: "done", combining_signals: "done" },
-    message: `Análise visual concluída: ${result.framesAnalyzed} frames examinados e ${result.visualEvents.length} evento(s) visual(is) identificado(s) pelo modelo local ${result.model}.`,
-  });
+  return moveTo(job, "scoring_segments", { steps: { analyzing_video: "done", combining_signals: "done" }, message: "Análise visual concluída: " + result.framesAnalyzed + " frames examinados e " + result.visualEvents.length + " evento(s) identificado(s) pelo modelo local " + result.model + "." });
 }
 
 async function runScoringSegments(job: Row): Promise<Row> {
