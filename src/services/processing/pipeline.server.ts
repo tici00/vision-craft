@@ -14,6 +14,7 @@ import type { AnalysisJobRequest } from "@/services/analysis/contracts";
 import type { AnalysisStage, ProcessingStep } from "@/types/video-editor";
 
 import { selectShortClipCandidates } from "./clipSelection.server";
+import { analyzeVideoFrames } from "./visualAnalysis.server";
 import { AiGatewayError } from "./aiRouter.server";
 import { buildCreatorIntelligence } from "@/services/intelligence/creatorIntelligence";
 import {
@@ -36,6 +37,7 @@ import {
   type RenderClipRequest,
 } from "@/services/worker/workerClient.server";
 import {
+  extractVideoFrames,
   transcribeAudioChunks,
   transcribeDirectSource,
   transcribeMp3Chunk,
@@ -89,7 +91,7 @@ const STAGE_PROGRESS: Partial<Record<AnalysisStage, number>> = {
 const STAGE_LABEL: Partial<Record<AnalysisStage, string>> = {
   preparing: "Preparando vídeo",
   extracting_audio: "Extraindo áudio",
-  transcribing: "Transcrevendo o vídeo",
+  transcribing: "Transcrevendo o vídeo",\n  analyzing_video: "Analisando imagens do vídeo",
   scoring_segments: "Selecionando os melhores momentos",
   preparing_outputs: "Preparando os cortes",
   rendering: "Gerando os arquivos dos cortes",
@@ -709,7 +711,55 @@ async function runTranscribing(job: Row): Promise<Row> {
     },
     message: `${result.segments.length} trecho(s) de fala transcrito(s)${
       result.language ? ` · idioma ${result.language}` : ""
-    }. A análise de imagem depende do serviço de mídia externo e não foi executada.`,
+    }. Próxima etapa: análise visual real dos frames.`,
+  });
+}
+
+
+async function runAnalyzingVideo(job: Row): Promise<Row> {
+  const request = await requestPayload(job);
+  if (!isWorkerConfigured()) {
+    throw new Error("Análise visual indisponível: configure o serviço de mídia para extrair frames reais do vídeo. Nenhum resultado visual será simulado.");
+  }
+
+  const workerPayload = (job.worker_payload && typeof job.worker_payload === "object"
+    ? job.worker_payload
+    : {}) as Record<string, unknown>;
+  const existing = workerPayload.visualAnalysis as Record<string, unknown> | undefined;
+  if (existing?.status === "completed" && existing.result) {
+    return moveTo(job, "scoring_segments", {
+      steps: { analyzing_video: "done", combining_signals: "done" },
+      message: "Análise visual recuperada do checkpoint persistido; nenhum frame foi reprocessado.",
+    });
+  }
+
+  const duration = Number(request.sourceVideo.durationSeconds ?? 0);
+  const intervalSeconds = Math.max(5, Math.min(300, Math.ceil(duration > 0 ? duration / 12 : 30)));
+  const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 12 * 3600);
+  const frames = await extractVideoFrames({ sourceUrl, intervalSeconds, maxFrames: 12 });
+  const result = await analyzeVideoFrames(frames, {
+    description: request.context.description,
+    mainActivity: request.context.mainActivity,
+    contentTypes: request.context.contentTypes,
+  });
+
+  const nextPayload = {
+    ...workerPayload,
+    visualAnalysis: {
+      status: "completed",
+      intervalSeconds,
+      frameTimestamps: frames.map((frame) => frame.timestampSeconds),
+      result,
+    },
+  };
+  const { error } = await supabaseAdmin.from("processing_jobs")
+    .update({ worker_payload: nextPayload as unknown as Row, worker_stage: "visual_analysis_completed" })
+    .eq("id", job.id);
+  if (error) throw new Error(error.message);
+
+  return moveTo(job, "scoring_segments", {
+    steps: { analyzing_video: "done", combining_signals: "done" },
+    message: `Análise visual concluída: ${result.framesAnalyzed} frames examinados e ${result.visualEvents.length} evento(s) visual(is) identificado(s) pelo modelo local ${result.model}.`,
   });
 }
 
@@ -834,7 +884,7 @@ async function runScoringSegments(job: Row): Promise<Row> {
         selection_rank: candidate.selectionRank,
         selection_reason: candidate.selectionReason,
         transcript_excerpt: excerptFor(candidate.startSeconds, candidate.endSeconds),
-        analysis_sources: ["transcript", "context"],
+        analysis_sources: visualEvents.length ? ["transcript", "context", "video"] : ["transcript", "context"],
         evaluations: { dimensions: candidate.scores } as unknown as Row,
         evaluated_at: new Date().toISOString(),
         order_index: index,
