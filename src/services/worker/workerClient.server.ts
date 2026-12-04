@@ -11,6 +11,9 @@ export {
   checkWorkerHealth,
   extractAudio,
   extractVideoFrames,
+  createVisionFrameJob,
+  getVisionFrameJob,
+  getVisionFrameJobFrames,
 } from "./workerClient.transport.server";
 
 export type {
@@ -23,6 +26,7 @@ export type {
   WorkerHealth,
   WorkerConfig,
   ExtractedVideoFrame,
+  VisionFrameJobStatus,
 } from "./workerClient.transport.server";
 
 import {
