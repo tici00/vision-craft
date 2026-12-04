@@ -89,6 +89,16 @@ function ResultsPage() {
       ),
   });
 
+  const refreshClipPlaybackUrl = useCallback(
+    (clipId: string) =>
+      videoProcessingService.refreshResultPlaybackUrl({
+        projectId,
+        resultId: clipId,
+        kind: "clip",
+      }),
+    [projectId],
+  );
+
   const refreshPreviewUrl = useCallback(
     (result: VideoPreviewResult) => {
       const kind = preview?.id === result.id ? preview.kind : null;
@@ -173,13 +183,7 @@ function ResultsPage() {
                   <ClipCard
                     key={clip.id}
                     clip={clip}
-                    refreshPlaybackUrl={() =>
-                      videoProcessingService.refreshResultPlaybackUrl({
-                        projectId,
-                        resultId: clip.id,
-                        kind: "clip",
-                      })
-                    }
+                    refreshPlaybackUrl={refreshClipPlaybackUrl}
                     onDownload={() =>
                       exportResult.mutate({ resultId: clip.id, kind: "clip" })
                     }
@@ -404,7 +408,7 @@ function ClipCard({
   onDelete,
 }: {
   clip: ShortClip;
-  refreshPlaybackUrl: () => Promise<string | null>;
+  refreshPlaybackUrl: (clipId: string) => Promise<string | null>;
   onDownload: () => void;
   downloadPending: boolean;
   onKeepToggle: () => void;
@@ -420,7 +424,7 @@ function ClipCard({
     let active = true;
     setPlaybackLoading(true);
     setPlaybackError(false);
-    refreshPlaybackUrl()
+    refreshPlaybackUrl(clip.id)
       .then((url) => {
         if (!active) return;
         if (!url) {
@@ -438,7 +442,7 @@ function ClipCard({
     return () => {
       active = false;
     };
-  }, [isPlaying, refreshPlaybackUrl]);
+  }, [isPlaying, refreshPlaybackUrl, clip.id]);
 
   return (
     <article className="panel hover-lift overflow-hidden">
