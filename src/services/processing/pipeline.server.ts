@@ -739,7 +739,7 @@ async function runAnalyzingVideo(job: Row): Promise<Row> {
   if (existing?.status === "completed" && existing.result) return moveTo(job, "scoring_segments", { steps: { analyzing_video: "done", combining_signals: "done" }, message: "Análise visual recuperada do checkpoint persistido." });
   let workerJobId = typeof existing?.workerJobId === "string" ? existing.workerJobId : null;
   const duration = Number(request.sourceVideo.durationSeconds ?? 0);
-  const intervalSeconds = Math.max(5, Math.min(3600, Math.ceil(duration > 0 ? duration / 12 : 30)));
+  const intervalSeconds = Math.max(5, Math.min(300, Math.ceil(duration > 0 ? duration / 12 : 30)));
   if (!workerJobId) {
     const sourceUrl = await createSignedSourceUrl(request.sourceVideo.storagePath!, 7 * 24 * 3600);
     workerJobId = await createVisionFrameJob({ sourceUrl, intervalSeconds, maxFrames: 12, requestKey: job.id });
