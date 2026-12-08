@@ -503,7 +503,7 @@ export async function extractVideoFrames(params: {
   maxFrames?: number;
 }): Promise<ExtractedVideoFrame[]> {
   const maxFrames = Math.max(1, Math.min(12, Math.floor(params.maxFrames ?? 12)));
-  const intervalSeconds = Math.max(5, Math.min(3600, Math.floor(params.intervalSeconds)));
+  const intervalSeconds = Math.max(5, Math.min(300, Math.floor(params.intervalSeconds)));
   const payload = await workerRequest<{
     ok?: boolean;
     error?: string;
